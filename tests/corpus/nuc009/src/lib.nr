@@ -90,6 +90,15 @@ pub fn vuln_7(a: u32, b: u32) -> u32 {
     m
 }
 
+// expect: NUC-009
+pub fn vuln_8(x: u32) -> u32 {
+    // Safety: only the checked subtraction underflow bounds h (2h <= x),
+    // missing the upper check on the remainder so h = 0 passes for every x
+    let h = unsafe { half_hint(x) };
+    let _rest = x - 2 * h;
+    h
+}
+
 pub fn safe_1(y: u64) -> u64 {
     // Safety: r * r <= y < (r + 1) * (r + 1) pins the root
     let r = unsafe { sqrt_hint(y) };
@@ -133,6 +142,13 @@ pub fn safe_5(x: u32) -> u32 {
     h
 }
 
+pub fn safe_6(x: u32) -> (u32, u32) {
+    // Safety: the remainder x - 2h is returned for the caller to bound
+    let h = unsafe { half_hint(x) };
+    let rest = x - 2 * h;
+    (h, rest)
+}
+
 // The look-alikes accept honest witnesses (run with `nargo test`).
 #[test]
 fn honest_inputs_pass() {
@@ -146,4 +162,5 @@ fn honest_inputs_pass() {
     let _ = safe_4(8);
     let _ = safe_5(9);
     let _ = safe_5(8);
+    let _ = safe_6(9);
 }

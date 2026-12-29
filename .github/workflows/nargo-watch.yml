@@ -1,0 +1,90 @@
+name: Nargo Watch
+
+on:
+  schedule:
+    # Weekly on Monday at 08:00 UTC.
+    - cron: "0 8 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  check-nargo-release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Check latest noir-lang/noir release
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          pinned=$(grep -m1 'noir-lang/noir' Cargo.toml | sed -n 's/.*tag = "\([^"]*\)".*/\1/p')
+          if [ -z "$pinned" ]; then
+            echo "::error::Could not extract pinned noir-lang/noir tag from Cargo.toml"
+            exit 1
+          fi
+
+          latest=$(gh api repos/noir-lang/noir/releases?per_page=10 \
+            --jq '[.[] | select(.draft == false)][0].tag_name')
+          release_url=$(gh api repos/noir-lang/noir/releases?per_page=10 \
+            --jq '[.[] | select(.draft == false)][0].html_url')
+
+          echo "Pinned nargo tag: $pinned"
+          echo "Latest nargo tag: $latest"
+          echo "pinned=$pinned" >> "$GITHUB_OUTPUT"
+          echo "latest=$latest" >> "$GITHUB_OUTPUT"
+          echo "url=$release_url" >> "$GITHUB_OUTPUT"
+          if [ "$pinned" != "$latest" ]; then
+            echo "outdated=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "outdated=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Open or update tracking issue
+        if: steps.check.outputs.outdated == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PINNED: ${{ steps.check.outputs.pinned }}
+          LATEST: ${{ steps.check.outputs.latest }}
+          RELEASE_URL: ${{ steps.check.outputs.url }}
+        run: |
+          set -euo pipefail
+          title="Upgrade nargo dependency to ${LATEST}"
+          body=$(cat <<EOF
+          A newer \`noir-lang/noir\` release is available.
+
+          - **Pinned in \`Cargo.toml\`:** \`${PINNED}\`
+          - **Latest upstream release:** [${LATEST}](${RELEASE_URL})
+
+          ### Upgrade checklist
+
+          - [ ] Update the pinned \`noir-lang/noir\` git tags in \`Cargo.toml\` and run \`cargo update\`
+          - [ ] Update \`noir_version!\` in \`src/report.rs\`
+          - [ ] Update the \`noirup\` toolchain version in \`.github/workflows/ci.yml\`
+          - [ ] Run \`cargo clippy --all-targets -- -D warnings\`, \`cargo test\`, and \`nargo test\` across \`tests/corpus/*\` and \`tests/exploits\`
+          - [ ] Update \`README.md\` and \`CHANGELOG.md\`
+          EOF
+          )
+
+          existing=$(gh issue list \
+            --state open \
+            --search "Upgrade nargo dependency to in:title" \
+            --json number,title \
+            --jq '.[0] // empty')
+
+          if [ -n "$existing" ]; then
+            number=$(echo "$existing" | jq -r '.number')
+            existing_title=$(echo "$existing" | jq -r '.title')
+            if [ "$existing_title" = "$title" ]; then
+              echo "Tracking issue #${number} is already up to date for ${LATEST}."
+            else
+              gh issue edit "$number" --title "$title" --body "$body"
+              echo "Updated tracking issue #${number} to ${LATEST}."
+            fi
+          else
+            gh issue create --title "$title" --body "$body"
+          fi

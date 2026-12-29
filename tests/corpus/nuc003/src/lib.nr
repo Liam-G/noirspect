@@ -28,6 +28,12 @@ unconstrained fn split_hint(x: Field) -> (Field, Field) {
     (lo, (x - lo) / 340282366920938463463374607431768211456)
 }
 
+unconstrained fn split_u128_hint(x: Field) -> (u128, u128) {
+    let lo = x as u128;
+    let hi = ((x - (lo as Field)) / TWO_POW_128) as u128;
+    (lo, hi)
+}
+
 global TWO_POW_128: Field = 340282366920938463463374607431768211456;
 // The BN254 scalar field modulus, as 128-bit limbs.
 global PLO: Field = 53438638232309528389504892708671455233;
@@ -94,6 +100,20 @@ pub fn vuln_6(x: Field) {
     lo.assert_max_bit_size::<128>();
     hi.assert_max_bit_size::<128>();
     assert(lo + hi * 340282366920938463463374607431768211456 == x);
+}
+
+// expect: NUC-003
+pub fn vuln_7(x: Field) {
+    // Safety: both halves are range checked and recombined, but only the high
+    // limb of the modulus check is present (missing rlo.assert_max_bit_size)
+    let (lo, hi) = unsafe { split_hint(x) };
+    lo.assert_max_bit_size::<128>();
+    hi.assert_max_bit_size::<128>();
+    assert(lo + hi * TWO_POW_128 == x);
+    // Safety: borrow is boolean by type
+    let borrow = unsafe { lte_hint(PLO, lo) };
+    let rhi = PHI - hi - (borrow as Field);
+    rhi.assert_max_bit_size::<128>();
 }
 
 pub fn safe_1(x: Field) {
@@ -165,6 +185,13 @@ pub fn safe_6(x: Field) {
     rhi.assert_max_bit_size::<128>();
 }
 
+pub fn safe_7(x: Field) {
+    // Safety: u128 limbs are range checked by type, and hi < PHI keeps hi * 2^128 + lo < p
+    let (lo, hi) = unsafe { split_u128_hint(x) };
+    assert(hi < 64323764613183177041862057485226039389);
+    assert((lo as Field) + (hi as Field) * TWO_POW_128 == x);
+}
+
 // The look-alikes accept honest witnesses (run with `nargo test`).
 #[test]
 fn honest_inputs_pass() {
@@ -175,4 +202,5 @@ fn honest_inputs_pass() {
     safe_5(5);
     safe_6(5);
     safe_6(-1);
+    safe_7(5);
 }

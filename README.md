@@ -16,19 +16,26 @@ and the line of the weak check.
 ## Quick start
 
 Download a prebuilt binary for Linux (x86_64, arm64) or macOS (arm64) from the
-[latest release](https://github.com/Liam-G/noirspect/releases/latest), or build
+[latest release](https://github.com/Liam-G/noirspect/releases/latest), install
+via Homebrew (see the formula template in
+[`packaging/homebrew/noirspect.rb`](packaging/homebrew/noirspect.rb)), or build
 from source with Rust 1.89 or newer. `nargo` is not needed either way:
 noirspect builds the compiler crates of nargo 1.0.0-rc.5 into itself
 (`noirspect --version` names the release).
 
 ```console
-cargo install --locked --git https://github.com/Liam-G/noirspect --tag v0.3.0
+cargo install --locked --git https://github.com/Liam-G/noirspect --tag v0.4.0
 noirspect lint --program-dir examples/vulnerable
 echo $?  # 2: findings were reported
 
 noirspect lint --program-dir examples/fixed
 echo $?  # 0: clean
 ```
+
+For Homebrew tap maintainers, copy
+[`packaging/homebrew/noirspect.rb`](packaging/homebrew/noirspect.rb) into your
+tap repository (`Formula/noirspect.rb`) and fill in the SHA-256 checksums from
+the release `.sha256` files so users can run `brew install Liam-G/tap/noirspect`.
 
 ```text
 [HIGH] NUC-002: Missing remainder bound
@@ -115,16 +122,40 @@ jobs:
       security-events: write
     steps:
       - uses: actions/checkout@v7
-      - uses: Liam-G/noirspect@v0.3.0
+        with:
+          fetch-depth: 0 # needed when changed-only is true
+      - uses: Liam-G/noirspect@v0.4.0
         with:
           program-dir: circuits
           args: --workspace
+          changed-only: "true" # optional: PR-only incremental mode
 ```
 
 The Action downloads the release binary for the runner and checks its SHA-256
 checksum; on other platforms it builds noirspect from source. SARIF paths are
 relative to the directory noirspect runs in, so they resolve in code scanning
 when `program-dir` is a subdirectory.
+
+### Filtering and incremental PR analysis
+
+Large Noir workspaces can take several minutes to lower in full. Narrow a run
+before expensive SSA lowering with repeatable `--filter`, `--only-file`, or
+`--changed-since` flags:
+
+```console
+# Substring or glob filters on entry point / function paths (repeatable)
+noirspect lint --workspace --filter my_mod::verify --filter '*::check_*'
+
+# Restrict to specific .nr files (skips untouched packages and entry points)
+noirspect lint --workspace --only-file circuits/src/verify.nr
+
+# PR CI: analyze only .nr files changed since origin/main (exits 0 if none)
+noirspect lint --workspace --changed-since origin/main
+```
+
+Reports show both `entry points analyzed` and `entry points filtered out` (and
+`summary.entry_points_filtered` in JSON). When no `.nr` files match, noirspect
+exits cleanly with `0`.
 
 ### Adopting on existing code
 
@@ -185,8 +216,8 @@ let i = unsafe { find_hint(keys, key) };
 A linter is only kept switched on if its findings are usually real, so
 precision is measured from the start.
 
-**Seeded suite.** [`tests/corpus`](tests/corpus) holds 52 vulnerable circuits
-and 47 correct look-alikes, at least 5 of each per rule. `cargo test` requires
+**Seeded suite.** [`tests/corpus`](tests/corpus) holds 55 vulnerable circuits
+and 50 correct look-alikes, at least 5 of each per rule. `cargo test` requires
 every vulnerable circuit to be flagged with exactly its rule, and no
 look-alike to be flagged at all. Both hold.
 
@@ -201,19 +232,19 @@ now vulnerable cases that the rules flag, next to sound look-alikes.
 
 **Mutation recall.** [`scripts/mutation_recall.py`](scripts/mutation_recall.py)
 deletes one assertion at a time from the correct look-alikes of NUC-001 to
-NUC-006 and NUC-009 and checks whether noirspect flags the mutant. Of 72
+NUC-006 and NUC-009 and checks whether noirspect flags the mutant. Of 79
 mutants, triaged by hand:
 
 | Outcome | Mutants |
 |---|---:|
-| Flagged by noirspect | 52 |
+| Flagged by noirspect | 62 |
 | Not under-constrained: the deleted check was redundant (7), or the hint result is returned for the caller to check (1) | 8 |
 | Hint result left with no constraint at all, which the compiler reports | 9 |
-| Missed by both: a decomposition whose recombination or half of its modulus check is deleted, and a halving checked only by an underflow | 3 |
+| Missed by both | 0 |
 
-Of the 64 mutants that are under-constrained, noirspect flags 52 (31 of 44 in
-0.2, 25 in 0.1), the compiler's own check reports 9 others, and 3 are caught
-by neither.
+Of the 71 mutants that are under-constrained, noirspect flags 62 (52 of 64 in
+0.3, 31 of 44 in 0.2, 25 in 0.1), the compiler's own check reports the other 9,
+and 0 are missed by both.
 
 **Real-world runs.** Run with all rules on, including NUC-007, on the Noir
 standard library and every library in Noir's own external-library CI, at the
@@ -280,6 +311,19 @@ arithmetic), which is why it is off by default.
 | [NAVe](https://arxiv.org/abs/2601.09372) | SMT-based formal verification of ACIR | Complements noirspect: slower, but proves full constraint |
 | [zkFuzz](https://arxiv.org/abs/2504.11961) | Fuzzing for under- and over-constrained circuits | Evaluated on Circom |
 | [Circomspect](https://github.com/trailofbits/circomspect) | Static analysis passes for Circom | The model for noirspect, for a different language |
+
+## Webcracy security tools
+
+`noirspect` is part of the [Webcracy](https://webcracy.ch) open-source security
+toolset, sharing the same exit-code convention (`0` clean, `1` error, `2`
+findings) and text / JSON / SARIF report style:
+
+- **[noirspect](https://github.com/Liam-G/noirspect)** — Static analyzer for under-constrained values in Noir zero-knowledge circuits
+- **[jwt-audit](https://github.com/Liam-G/jwt-audit)** — Authorization-first JWT security auditor for pentests and CI
+- **[oidc-audit](https://github.com/Liam-G/oidc-audit)** — Offline-first OAuth 2.0 and OpenID Connect configuration linter
+- **[webauthn-audit](https://github.com/Liam-G/webauthn-audit)** — Offline-first security auditor for WebAuthn and passkey ceremonies
+- **[tamarium](https://github.com/Liam-G/tamarium)** — Regression tests for Tamarin protocol verification models
+- **[php2shell-audit](https://github.com/Liam-G/php2shell-audit)** — Non-destructive exposure scanner for PHP-core RCE vulnerabilities
 
 ## License
 

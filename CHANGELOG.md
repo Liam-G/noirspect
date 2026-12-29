@@ -2,6 +2,40 @@
 
 All notable changes to this project will be documented in this file.
 
+## 0.4.0 - 2026-12-29
+
+- Add incremental and filtered analysis flags for fast local iteration and PR CI:
+  - `--filter <PATTERN>` (repeatable substring or `*`/`?` glob filter on entry
+    point names or `package::entry` paths);
+  - `--only-file <PATH>` (repeatable) and `--changed-since <GIT_REF>` (uses
+    `git diff --name-only <REF> -- '*.nr'`) to skip untouched packages and entry
+    points before SSA lowering;
+  - text and JSON reports now include how many entry points were filtered out,
+    and runs where no `.nr` files match exit cleanly with `0`.
+- Close all three previously missed under-constrained mutants from the mutation
+  recall suite (0 of 71 under-constrained mutants now missed by both noirspect
+  and the compiler, with 0 false positives across 50 look-alikes and all 465
+  entry points of the Noir standard library):
+  - **NUC-001** now detects disconnected hint subgraphs whose constraints only
+    reference constants and other hints without ever tying back to any circuit
+    input (such as a decomposition whose recombination check is deleted while
+    its borrow/modulus check remains).
+  - **NUC-003** now verifies exact combined limb bounds against the BN254 field
+    modulus and requires every limb—not just the top limb—to participate in the
+    modulus check when the combined range reaches `p`, catching half-deleted
+    modulus checks while staying quiet on strict top-limb bounds (`hi < PHI`).
+  - **NUC-009** now recognizes checked unsigned subtractions (`a - b`) as
+    implicit directional bounds (`a >= b`), catching hints constrained only by
+    an underflow check (such as `let _rest = x - 2 * h;` without bounding `rest`).
+- Expand the seeded corpus to 55 vulnerable circuits and 50 correct look-alikes
+  covering the three newly caught patterns.
+- Add `changed-only` input to the composite GitHub Action (`action.yml`) to pass
+  `--changed-since` against the PR base commit automatically.
+- Add a weekly `.github/workflows/nargo-watch.yml` workflow that checks
+  `noir-lang/noir` releases against the pinned tag in `Cargo.toml` and opens or
+  updates a tracking issue when a newer `nargo` release is available.
+- Add a Homebrew formula template at `packaging/homebrew/noirspect.rb`.
+
 ## 0.3.0 - 2026-10-20
 
 - Support nargo 1.0.0-rc.5 (was 1.0.0-beta.26). `noirspect --version` names

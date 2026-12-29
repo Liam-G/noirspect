@@ -29,8 +29,14 @@ pub fn text_report(analysis: &Analysis) -> String {
         "noirspect lint report".to_string(),
         format!("packages: {}", analysis.packages.join(", ")),
         format!("entry points analyzed: {}", analysis.entries_analyzed),
-        format!("findings: {}", analysis.findings.len()),
     ];
+    if analysis.entries_filtered > 0 {
+        lines.push(format!(
+            "entry points filtered out: {}",
+            analysis.entries_filtered
+        ));
+    }
+    lines.push(format!("findings: {}", analysis.findings.len()));
     if analysis.baselined > 0 {
         lines.push(format!("left out by the baseline: {}", analysis.baselined));
     }
@@ -72,6 +78,10 @@ pub fn json_report(analysis: &Analysis) -> Value {
     let mut summary = serde_json::Map::new();
     summary.insert("packages".into(), json!(analysis.packages.len()));
     summary.insert("entry_points".into(), json!(analysis.entries_analyzed));
+    summary.insert(
+        "entry_points_filtered".into(),
+        json!(analysis.entries_filtered),
+    );
     summary.insert("findings".into(), json!(analysis.findings.len()));
     summary.insert("baselined".into(), json!(analysis.baselined));
     for severity in [

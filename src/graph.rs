@@ -578,11 +578,64 @@ impl<'a> Graph<'a> {
         best
     }
 
-    /// The bits `value` fits in when instruction `idx` is `value < C` for a
-    /// constant `C` and the comparison is asserted true, as in the bounds
-    /// check of a read from a fixed-size table, or when it reads an array of
-    /// `C` scalars at index `value`, which ACIR bounds checks itself.
-    fn asserted_below(&self, idx: usize, value: Val) -> Option<u32> {
+    /// The tightest inclusive upper bound proven by the value's type, a range
+    /// check, an asserted `x < C` comparison, or an array bounds check.
+    pub fn proven_max(&self, v: Val) -> Option<BigInt> {
+        let mut best: Option<BigInt> = None;
+        let mut consider = |max: BigInt| {
+            best = Some(match best.take() {
+                Some(prev) => prev.min(max),
+                None => max,
+            });
+        };
+        let bits_max = |bits: u32| (BigInt::one() << bits) - BigInt::one();
+        let mut current = Some(v);
+        while let Some(value) = current {
+            if let Some(bits) = self.type_of(value).and_then(int_bits) {
+                consider(bits_max(bits));
+            }
+            for idx in self.uses.get(&value).into_iter().flatten() {
+                if let Kind::RangeCheck {
+                    value: Operand::Val(checked),
+                    bits,
+                    ..
+                } = &self.instrs[*idx].kind
+                    && *checked == value
+                {
+                    consider(bits_max(*bits));
+                }
+                if let Some(max) = self.asserted_below_max(*idx, value) {
+                    consider(max);
+                }
+            }
+            current = match self.def(value).map(|i| &i.kind) {
+                Some(Kind::Cast {
+                    value: Operand::Val(inner),
+                    ..
+                }) => Some(*inner),
+                _ => None,
+            };
+        }
+        for idx in self.uses.get(&v).into_iter().flatten() {
+            if let Kind::Cast { .. } = &self.instrs[*idx].kind
+                && let Some(result) = self.instrs[*idx].results.first()
+            {
+                for use_idx in self.uses.get(result).into_iter().flatten() {
+                    if let Kind::RangeCheck { bits, .. } = &self.instrs[*use_idx].kind {
+                        consider(bits_max(*bits));
+                    }
+                    if let Some(max) = self.asserted_below_max(*use_idx, *result) {
+                        consider(max);
+                    }
+                }
+            }
+        }
+        best
+    }
+
+    /// The tightest inclusive upper bound `C - 1` when instruction `idx` is an
+    /// asserted `value < C` or a bounds-checked read from a fixed-size scalar array.
+    fn asserted_below_max(&self, idx: usize, value: Val) -> Option<BigInt> {
         let instr = self.instrs[idx];
         if let Kind::ArrayGet {
             array: Operand::Val(array),
@@ -594,7 +647,7 @@ impl<'a> Graph<'a> {
                 .strip_prefix('[')
                 .is_some_and(|t| !t.starts_with(['[', '(']));
             let len = array_len(typ).filter(|len| *len > 0 && scalar)?;
-            return (*index == value).then(|| BigInt::from(len - 1).bits() as u32);
+            return (*index == value).then(|| BigInt::from(len - 1));
         }
         let Kind::Binary {
             op: BinOp::Lt,
@@ -610,8 +663,16 @@ impl<'a> Graph<'a> {
             matches!(&self.instrs[*i].kind, Kind::Constrain { lhs: Operand::Val(r), rhs, .. }
                 if r == result && rhs.constant().is_some_and(|c| !c.is_zero()))
         });
-        (*x == value && asserted && limit.is_positive())
-            .then(|| (limit - BigInt::one()).bits() as u32)
+        (*x == value && asserted && limit.is_positive()).then(|| limit - BigInt::one())
+    }
+
+    /// The bits `value` fits in when instruction `idx` is `value < C` for a
+    /// constant `C` and the comparison is asserted true, as in the bounds
+    /// check of a read from a fixed-size table, or when it reads an array of
+    /// `C` scalars at index `value`, which ACIR bounds checks itself.
+    fn asserted_below(&self, idx: usize, value: Val) -> Option<u32> {
+        self.asserted_below_max(idx, value)
+            .map(|max| max.bits() as u32)
     }
 
     /// Linear view of a value, looking through additions, subtractions,
@@ -754,6 +815,38 @@ impl<'a> Graph<'a> {
                 for result in &self.instrs[*idx].results {
                     if seen.insert(*result) {
                         start.push(*result);
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Whether SSA value `v` may flow into a return value (bounded forward walk).
+    pub fn value_may_reach_return(&self, v: Val) -> bool {
+        let returned = self.returned_values.get_or_init(|| {
+            self.func
+                .returns()
+                .into_iter()
+                .filter_map(Operand::val)
+                .collect()
+        });
+        let mut stack = vec![v];
+        let mut seen: HashSet<Val> = HashSet::from([v]);
+        while let Some(cur) = stack.pop() {
+            if returned.contains(&cur) {
+                return true;
+            }
+            if seen.len() > SLICE_BUDGET {
+                return true;
+            }
+            for idx in self.uses.get(&cur).into_iter().flatten() {
+                if self.is_hint_call.contains(idx) {
+                    continue;
+                }
+                for result in &self.instrs[*idx].results {
+                    if seen.insert(*result) {
+                        stack.push(*result);
                     }
                 }
             }

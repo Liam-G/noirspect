@@ -14,7 +14,10 @@ inputs:
     default: ""
   version:
     description: noirspect release tag to install.
-    default: v0.3.0
+    default: v0.4.0
+  changed-only:
+    description: "On pull requests, analyze only `.nr` files changed since the PR base ref (via `--changed-since`). Requires sufficient git history (e.g. `fetch-depth: 0`)."
+    default: "false"
   sarif-file:
     description: Where to write the SARIF report.
     default: noirspect.sarif
@@ -76,10 +79,29 @@ runs:
         PROGRAM_DIR: ${{ inputs.program-dir }}
         SARIF_FILE: ${{ inputs.sarif-file }}
         EXTRA_ARGS: ${{ inputs.args }}
+        CHANGED_ONLY: ${{ inputs.changed-only }}
+        PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        PR_BASE_REF: ${{ github.base_ref }}
       run: |
         set +e
+        changed_args=()
+        if [ "$CHANGED_ONLY" = "true" ]; then
+          ref=""
+          if [ -n "$PR_BASE_SHA" ] && git rev-parse --verify "${PR_BASE_SHA}^{commit}" >/dev/null 2>&1; then
+            ref="$PR_BASE_SHA"
+          elif [ -n "$PR_BASE_REF" ] && git rev-parse --verify "origin/${PR_BASE_REF}^{commit}" >/dev/null 2>&1; then
+            ref="origin/$PR_BASE_REF"
+          elif [ -n "$PR_BASE_REF" ] && git rev-parse --verify "${PR_BASE_REF}^{commit}" >/dev/null 2>&1; then
+            ref="$PR_BASE_REF"
+          fi
+          if [ -n "$ref" ]; then
+            changed_args=(--changed-since "$ref")
+          elif [ -n "$PR_BASE_SHA" ] || [ -n "$PR_BASE_REF" ]; then
+            echo "::warning::changed-only requested but PR base ref is unavailable locally (try actions/checkout with fetch-depth: 0); running full analysis."
+          fi
+        fi
         # shellcheck disable=SC2086 # EXTRA_ARGS is a list of flags
-        noirspect lint --program-dir "$PROGRAM_DIR" --format sarif --output "$SARIF_FILE" $EXTRA_ARGS
+        noirspect lint --program-dir "$PROGRAM_DIR" --format sarif --output "$SARIF_FILE" "${changed_args[@]}" $EXTRA_ARGS
         code=$?
         echo "exit-code=$code" >> "$GITHUB_OUTPUT"
         if [ "$code" -eq 1 ]; then exit 1; fi

@@ -251,8 +251,133 @@ fn parallel_jobs_match_a_sequential_run() {
             .collect::<Vec<_>>()
     };
     let sequential = ids("1");
-    assert_eq!(sequential.len(), 6);
+    assert_eq!(sequential.len(), 7);
     assert_eq!(ids("3"), sequential);
+}
+
+#[test]
+fn filter_selects_matching_entry_points_only() {
+    let corpus = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus/nuc002");
+
+    // Repeatable substring and glob filters.
+    let out = lint(
+        &corpus,
+        &[
+            "--format", "json", "--filter", "vuln_1", "--filter", "*vuln_2",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(2));
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["summary"]["entry_points"], 2);
+    assert!(
+        report["summary"]["entry_points_filtered"].as_u64().unwrap() >= 8,
+        "expected remaining entries to be filtered out: {report}"
+    );
+    assert_eq!(rule_ids(&report), ["NUC-002", "NUC-002"]);
+
+    // Pattern matching no entry points exits cleanly with 0.
+    let none = lint(&corpus, &["--format", "json", "--filter", "does_not_exist"]);
+    assert_eq!(none.status.code(), Some(0));
+    let report: Value = serde_json::from_slice(&none.stdout).unwrap();
+    assert_eq!(report["summary"]["entry_points"], 0);
+    assert_eq!(report["summary"]["findings"], 0);
+    assert!(report["summary"]["entry_points_filtered"].as_u64().unwrap() >= 10);
+
+    // Text output reports how many entry points were filtered out.
+    let text_out = lint(&corpus, &["--filter", "vuln_1"]);
+    let text = String::from_utf8(text_out.stdout).unwrap();
+    assert!(
+        text.contains("entry points analyzed: 1") && text.contains("entry points filtered out:"),
+        "unexpected text report:\n{text}"
+    );
+}
+
+#[test]
+fn only_file_and_changed_since_filter_before_lowering() {
+    let dir = tempdir("only-file");
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(
+        dir.join("Nargo.toml"),
+        "[package]\nname = \"multi\"\ntype = \"lib\"\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("src/lib.nr"), "mod a;\nmod b;\n").unwrap();
+    std::fs::write(
+        dir.join("src/a.nr"),
+        "unconstrained fn divmod(n: u32, d: u32) -> (u32, u32) { (n / d, n % d) }\n\
+         pub fn bad_a(n: u32, d: u32) -> u32 {\n\
+             // Safety: missing remainder bound\n\
+             let (q, r) = unsafe { divmod(n, d) };\n\
+             assert(q * d + r == n);\n\
+             q\n\
+         }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("src/b.nr"),
+        "unconstrained fn is_zero_hint(x: Field) -> Field { if x == 0 { 1 } else { 0 } }\n\
+         pub fn bad_b(x: Field) -> Field {\n\
+             // Safety: one-sided is-zero\n\
+             let f = unsafe { is_zero_hint(x) };\n\
+             assert(x * f == 0);\n\
+             f\n\
+         }\n",
+    )
+    .unwrap();
+
+    // Selecting only src/a.nr analyzes bad_a and skips bad_b.
+    let only_a = lint(&dir, &["--format", "json", "--only-file", "src/a.nr"]);
+    assert_eq!(only_a.status.code(), Some(2));
+    let report: Value = serde_json::from_slice(&only_a.stdout).unwrap();
+    assert_eq!(report["summary"]["entry_points"], 1);
+    assert_eq!(report["summary"]["entry_points_filtered"], 1);
+    assert_eq!(rule_ids(&report), ["NUC-002"]);
+
+    // Selecting a non-matching path exits cleanly with 0.
+    let unmatched = lint(&dir, &["--format", "json", "--only-file", "src/other.nr"]);
+    assert_eq!(unmatched.status.code(), Some(0));
+    let report: Value = serde_json::from_slice(&unmatched.stdout).unwrap();
+    assert_eq!(report["summary"]["entry_points"], 0);
+    assert_eq!(report["summary"]["findings"], 0);
+
+    // Verify --changed-since against a real temporary git repo.
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&dir)
+            .args(args)
+            .output()
+            .expect("run git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    git(&["init"]);
+    git(&["config", "user.email", "test@example.com"]);
+    git(&["config", "user.name", "Test"]);
+    git(&["add", "."]);
+    git(&["commit", "-m", "initial"]);
+
+    // No `.nr` files changed since HEAD -> 0 analyzed, exit 0.
+    let clean_diff = lint(&dir, &["--format", "json", "--changed-since", "HEAD"]);
+    assert_eq!(clean_diff.status.code(), Some(0));
+    let report: Value = serde_json::from_slice(&clean_diff.stdout).unwrap();
+    assert_eq!(report["summary"]["entry_points"], 0);
+    assert_eq!(report["summary"]["findings"], 0);
+
+    // Touch only src/b.nr -> only bad_b (NUC-004) is analyzed and reported.
+    let b_path = dir.join("src/b.nr");
+    let b_text = std::fs::read_to_string(&b_path).unwrap();
+    std::fs::write(&b_path, format!("// touched\n{b_text}")).unwrap();
+    let changed_b = lint(&dir, &["--format", "json", "--changed-since", "HEAD"]);
+    assert_eq!(changed_b.status.code(), Some(2));
+    let report: Value = serde_json::from_slice(&changed_b.stdout).unwrap();
+    assert_eq!(report["summary"]["entry_points"], 1);
+    assert_eq!(report["summary"]["entry_points_filtered"], 1);
+    assert_eq!(rule_ids(&report), ["NUC-004"]);
 }
 
 #[test]

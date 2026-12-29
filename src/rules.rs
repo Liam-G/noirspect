@@ -327,33 +327,116 @@ fn comparisons<'g>(
         })
 }
 
-/// NUC-001: every constraint touching the hint involves only the hint and constants.
+/// NUC-001: every constraint touching the hint involves only the hint and constants,
+/// or a closed group of hints that is never tied to any circuit input.
 fn constant_only(ctx: &mut Ctx, hint: &HintCall, slice: &HintSlice) {
     let g = ctx.g;
     if !has_live_args(g, hint) || slice.truncated || used_as_index(g, slice, hint.instr) {
         return;
     }
-    let touching: Vec<_> = touching(g, slice).collect();
-    if touching.is_empty() {
+    let touching_list: Vec<_> = touching(g, slice).collect();
+    if touching_list.is_empty() {
         return;
     }
     // Linked: some constraint involves an input or another hint. Two of the
     // hint's own values compared to each other (an order check) is not a
     // constant-only check either; NUC-006 covers that shape.
-    let linked = touching
+    let linked = touching_list
         .iter()
         .any(|c| c.leaves.may_reach_beyond(hint.instr) || c.leaves.may_be_several());
-    if linked {
+    if !linked {
+        // A library function may return the result for its caller to tie down.
+        let escapes = ctx.hint_escapes(hint);
+        let related = ctx.related(
+            touching_list[0].instr,
+            "only checked against a constant here",
+        );
+        ctx.push(
+            "NUC-001",
+            hint,
+            format!(
+                "the result of `{}` is only compared to constants; no constraint ties it to the inputs it was computed from",
+                hint.callee
+            ),
+            related,
+            escapes,
+        );
         return;
     }
-    // A library function may return the result for its caller to tie down.
-    let escapes = ctx.hint_escapes(hint);
-    let related = ctx.related(touching[0].instr, "only checked against a constant here");
+
+    // Check for a disconnected hint subgraph: this hint is only constrained
+    // against other hints and constants (e.g., a decomposition whose
+    // recombination was deleted while its borrow/modulus check remains).
+    let touches_other_hint = touching_list.iter().any(|c| {
+        c.leaves.exact().is_some_and(|leaves| {
+            leaves
+                .iter()
+                .any(|l| l.hint_call().is_some_and(|other| other != hint.instr))
+        })
+    });
+    if !touches_other_hint {
+        return;
+    }
+    const COMPONENT_CAP: usize = 64;
+    let mut comp: BTreeSet<usize> = BTreeSet::from([hint.instr]);
+    let mut queue: Vec<usize> = vec![hint.instr];
+    while let Some(h_idx) = queue.pop() {
+        if comp.len() > COMPONENT_CAP {
+            return;
+        }
+        let h = ctx.hint(h_idx);
+        let h_slice_owned;
+        let h_slice = if h_idx == hint.instr {
+            slice
+        } else {
+            if !has_live_args(g, h) {
+                return;
+            }
+            h_slice_owned = ctx.slice(h_idx);
+            if h_slice_owned.truncated || used_as_index(g, &h_slice_owned, h_idx) {
+                return;
+            }
+            &h_slice_owned
+        };
+        for c in touching(g, h_slice) {
+            let Some(leaves) = c.leaves.exact() else {
+                return;
+            };
+            for leaf in leaves {
+                match leaf {
+                    Leaf::Input(_) => return,
+                    Leaf::Hint { call: other, .. } => {
+                        if comp.insert(*other) {
+                            queue.push(*other);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Report only on hints that actually consume a value from outside the
+    // disconnected component (avoids duplicate findings on helper hints like
+    // a borrow hint that only takes limbs from the primary hint).
+    let takes_outside = hint.args.iter().any(|a| match g.leaves_of(a).exact() {
+        Some(leaves) => leaves.iter().any(|l| match l {
+            Leaf::Input(_) => true,
+            Leaf::Hint { call, .. } => !comp.contains(call),
+        }),
+        None => true,
+    });
+    if !takes_outside {
+        return;
+    }
+    let escapes = comp.iter().any(|&h| ctx.hint_escapes(ctx.hint(h)));
+    let related = ctx.related(
+        touching_list[0].instr,
+        "only checked against constants or other hints here",
+    );
     ctx.push(
         "NUC-001",
         hint,
         format!(
-            "the result of `{}` is only compared to constants; no constraint ties it to the inputs it was computed from",
+            "the result of `{}` is only checked against constants and other hints; no constraint ties it to any circuit input",
             hint.callee
         ),
         related,
@@ -580,13 +663,35 @@ fn unchecked_decomposition(ctx: &mut Ctx, idx: usize) {
     }
 }
 
-/// NUC-003, second form: every limb fits its slot, but the top limb's range
-/// reaches the field modulus, so `x` and `x + p` both decompose. The stdlib's
-/// `decompose` closes this by comparing the limbs to the modulus; any further
-/// constraint on the top limb is taken as such a comparison.
+/// BN254 scalar field modulus `p`.
+fn bn254_modulus() -> BigInt {
+    BigInt::parse_bytes(
+        b"21888242871839275222246405745257275088548364400416034343698204186575808495617",
+        10,
+    )
+    .expect("valid BN254 modulus")
+}
+
+/// Tightest inclusive upper bound proven on a single limb.
+fn limb_max(g: &Graph, v: Val) -> Option<BigInt> {
+    let stripped = g.strip_casts(v);
+    if g.boolean_checked().contains(&stripped) {
+        return Some(BigInt::from(1));
+    }
+    match (g.proven_max(v), g.proven_max(stripped)) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
+}
+
+/// NUC-003, second form: every limb fits its slot, but together the limbs can
+/// reach the field modulus, so `x` and `x + p` both decompose. The stdlib's
+/// `decompose` closes this by comparing every limb to the modulus; if any limb
+/// has no constraint beyond its own range/boolean check and the recombination,
+/// the modulus check is missing or incomplete.
 fn modulus_aliasing(ctx: &mut Ctx, idx: usize, call: usize, limbs: &[(Val, BigInt, Leaf)]) {
     let g = ctx.g;
-    let Some((top, weight, leaf)) = limbs.last() else {
+    let Some((top, weight, _)) = limbs.last() else {
         return;
     };
     let (Some(bound), Some(weight_bits)) =
@@ -598,32 +703,61 @@ fn modulus_aliasing(ctx: &mut Ctx, idx: usize, call: usize, limbs: &[(Val, BigIn
     if reach < FIELD_BITS {
         return;
     }
+    // Check exact combined range against the BN254 modulus: a tight constant
+    // upper bound such as `hi < PHI` can stay strictly below `p` even when
+    // `weight_bits + bound == 254`.
+    let mut max_total = BigInt::zero();
+    for (v, w, _) in limbs {
+        let Some(m) = limb_max(g, *v) else {
+            return;
+        };
+        max_total += m * w.abs();
+    }
+    if max_total < bn254_modulus() {
+        return;
+    }
     let slice = ctx.slice(call);
-    let top_value = g.strip_casts(*top);
-    let compared = slice.truncated
-        || touching(g, &slice).any(|c| {
+    if slice.truncated {
+        return;
+    }
+    let mut uncompared = Vec::new();
+    for (v, _, leaf) in limbs {
+        let value = g.strip_casts(*v);
+        let compared = touching(g, &slice).any(|c| {
             let own_range = matches!(
                 &g.instrs[c.instr].kind,
-                Kind::RangeCheck { value: Operand::Val(v), .. } if g.strip_casts(*v) == top_value
+                Kind::RangeCheck { value: Operand::Val(rv), .. } if g.strip_casts(*rv) == value
             );
-            c.instr != idx && !own_range && c.leaves.may_include(&Leaves::single(*leaf))
+            let own_bool = g.is_boolean_check(c.instr) == Some(value);
+            c.instr != idx
+                && !own_range
+                && !own_bool
+                && c.leaves.may_include(&Leaves::single(*leaf))
         });
-    if compared {
+        if !compared {
+            uncompared.push(*leaf);
+        }
+    }
+    if uncompared.is_empty() {
         return;
     }
     let hint = ctx.hint(call);
-    let escapes = ctx.escapes([*leaf]);
+    let escapes = ctx.escapes(uncompared.iter().copied());
     let related = ctx.related(idx, "recombined here");
-    ctx.push(
-        "NUC-003",
-        hint,
+    let message = if uncompared.len() == limbs.len() {
         format!(
             "the limbs from `{}` can represent values up to 2^{reach}, past the field modulus, so the input has more than one decomposition; compare the limbs to the modulus as `std::field::bn254::decompose` does",
             hint.callee
-        ),
-        related,
-        escapes,
-    );
+        )
+    } else {
+        format!(
+            "the limbs from `{}` can represent values up to 2^{reach}, past the field modulus, and {} of {} limbs are never compared to the modulus, so `x` and `x + p` can still alias",
+            hint.callee,
+            uncompared.len(),
+            limbs.len()
+        )
+    };
+    ctx.push("NUC-003", hint, message, related, escapes);
 }
 
 /// Bits a limb is proven to fit in: its type, a range check, or a boolean check.
@@ -951,7 +1085,46 @@ fn partial_selection(ctx: &mut Ctx, hint: &HintCall, slice: &HintSlice) {
     );
 }
 
-/// NUC-009: every constraint tying the hint to its inputs is a comparison in the same direction.
+/// The direction in which a checked unsigned subtraction `a - b` bounds the
+/// hint's values via its implicit underflow check `a >= b`.
+fn subtraction_bound(g: &Graph, idx: usize, call: usize) -> Option<Bound> {
+    let instr = g.instrs[idx];
+    let Kind::Binary {
+        op: BinOp::Sub,
+        unchecked: false,
+        lhs: a,
+        rhs: b,
+    } = &instr.kind
+    else {
+        return None;
+    };
+    let unsigned = instr
+        .results
+        .first()
+        .and_then(|v| g.type_of(*v))
+        .is_some_and(|t| t.starts_with('u') && int_bits(t).is_some_and(|bits| bits > 1));
+    if !unsigned {
+        return None;
+    }
+    let (hint_on_a, hint_on_b) = (
+        g.leaves_of(a).may_touch_call(call),
+        g.leaves_of(b).may_touch_call(call),
+    );
+    let increasing = |side: &Operand| {
+        g.linear(side)
+            .terms
+            .iter()
+            .all(|(atom, coeff)| !g.atom_leaves(atom).may_touch_call(call) || coeff.is_positive())
+    };
+    match (hint_on_a, hint_on_b) {
+        (false, true) if !g.leaves_of(a).is_empty() && increasing(b) => Some(Bound::Upper),
+        (true, false) if !g.leaves_of(b).is_empty() && increasing(a) => Some(Bound::Lower),
+        _ => None,
+    }
+}
+
+/// NUC-009: every constraint tying the hint to its inputs is a comparison (or
+/// checked unsigned subtraction underflow bound) in the same direction.
 fn one_directional_bound(ctx: &mut Ctx, hint: &HintCall, slice: &HintSlice) {
     let g = ctx.g;
     if !has_live_args(g, hint) || slice.truncated || used_as_index(g, slice, hint.instr) {
@@ -961,18 +1134,37 @@ fn one_directional_bound(ctx: &mut Ctx, hint: &HintCall, slice: &HintSlice) {
         .filter(|c| c.leaves.may_reach_beyond(hint.instr))
         .collect();
     let mut directions = BTreeSet::new();
+    let mut first_bound: Option<usize> = None;
     for c in &linking {
         match comparison_bound(g, c.instr, hint.instr) {
-            Some(bound) => directions.insert(bound == Bound::Upper),
+            Some(bound) => {
+                directions.insert(bound == Bound::Upper);
+                first_bound.get_or_insert(c.instr);
+            }
             None => return,
-        };
+        }
+    }
+    let mut sub_result_escapes = false;
+    for &idx in &slice.instrs {
+        if let Some(bound) = subtraction_bound(g, idx, hint.instr) {
+            directions.insert(bound == Bound::Upper);
+            first_bound.get_or_insert(idx);
+            if let Some(&res) = g.instrs[idx].results.first()
+                && g.value_may_reach_return(res)
+            {
+                sub_result_escapes = true;
+            }
+        }
     }
     if directions.len() != 1 {
         return;
     }
     let upper = directions.contains(&true);
+    // When only a checked subtraction bounds the hint and the difference itself
+    // is returned, a library caller may still bound that difference.
+    let escapes = linking.is_empty() && sub_result_escapes;
     let related = ctx.related(
-        linking[0].instr,
+        first_bound.expect("at least one bound"),
         if upper {
             "only bounded from above here"
         } else {
@@ -989,7 +1181,7 @@ fn one_directional_bound(ctx: &mut Ctx, hint: &HintCall, slice: &HintSlice) {
             if upper { "smaller" } else { "larger" },
         ),
         related,
-        false,
+        escapes,
     );
 }
 

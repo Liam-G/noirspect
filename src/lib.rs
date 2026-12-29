@@ -19,6 +19,10 @@ pub struct AnalysisOptions {
     pub workspace: bool,
     pub entry: EntryMode,
     pub function: Option<String>,
+    /// Substring or glob filters on entry point or function path.
+    pub filter: Vec<String>,
+    /// Restrict analysis to these `.nr` source files (`Some(vec![])` skips all entries).
+    pub only_files: Option<Vec<PathBuf>>,
     pub min_severity: Severity,
     /// Rules to run; rules not listed are skipped.
     pub rules: BTreeSet<&'static str>,
@@ -36,6 +40,8 @@ impl AnalysisOptions {
             workspace: false,
             entry: EntryMode::Auto,
             function: None,
+            filter: Vec::new(),
+            only_files: None,
             min_severity: Severity::Info,
             rules: RULES
                 .iter()
@@ -60,6 +66,8 @@ pub struct Analysis {
     pub root: PathBuf,
     pub packages: Vec<String>,
     pub entries_analyzed: usize,
+    /// Entry points excluded by `--function`, `--filter`, `--only-file`, or `--changed-since`.
+    pub entries_filtered: usize,
     pub findings: Vec<Finding>,
     /// Entry points the compiler could not lower to SSA; they are skipped.
     pub skipped: Vec<EntryError>,
@@ -74,6 +82,8 @@ pub fn analyze(options: &AnalysisOptions) -> Result<Analysis, String> {
         workspace: options.workspace,
         entry: options.entry,
         function_filter: options.function.as_deref(),
+        filter: &options.filter,
+        only_files: options.only_files.as_deref(),
         worker: options.worker.clone(),
     })?;
     Ok(analyze_loaded(&workspace, options))
@@ -83,6 +93,7 @@ pub fn analyze_loaded(workspace: &WorkspaceSsa, options: &AnalysisOptions) -> An
     let mut findings = Vec::new();
     let mut skipped = Vec::new();
     let mut entries_analyzed = 0;
+    let mut entries_filtered = 0;
     // Findings carry report paths; the compiler's printed names map onto them.
     let display: HashMap<&str, &str> = workspace
         .packages
@@ -104,7 +115,15 @@ pub fn analyze_loaded(workspace: &WorkspaceSsa, options: &AnalysisOptions) -> An
         .collect();
 
     for package in &workspace.packages {
+        entries_filtered += package.entries_filtered;
         let own_files: HashSet<&str> = package.sources.iter().map(|s| s.display.as_str()).collect();
+        let in_scope = |file: &str| {
+            own_files.contains(file)
+                && package
+                    .matched_files
+                    .as_ref()
+                    .is_none_or(|m| m.contains(file))
+        };
         for entry in &package.entries {
             let text = match &entry.ssa {
                 Ok(text) => text,
@@ -141,18 +160,17 @@ pub fn analyze_loaded(workspace: &WorkspaceSsa, options: &AnalysisOptions) -> An
                     for related in &mut finding.related {
                         normalize(&mut related.loc.file);
                     }
-                    // Only report code that belongs to the analyzed packages.
-                    if finding
-                        .loc
-                        .as_ref()
-                        .is_some_and(|l| own_files.contains(l.file.as_str()))
-                    {
+                    // Only report code that belongs to the analyzed packages (and matched files).
+                    if finding.loc.as_ref().is_some_and(|l| in_scope(&l.file)) {
                         findings.push(finding);
                     }
                 }
             }
         }
         for file in &package.sources {
+            if !in_scope(&file.display) {
+                continue;
+            }
             for mut finding in source::empty_safety_comments(&file.display, &file.text) {
                 finding.package = package.name.clone();
                 findings.push(finding);
@@ -179,6 +197,7 @@ pub fn analyze_loaded(workspace: &WorkspaceSsa, options: &AnalysisOptions) -> An
         root: workspace.root.clone(),
         packages: workspace.packages.iter().map(|p| p.name.clone()).collect(),
         entries_analyzed,
+        entries_filtered,
         findings,
         skipped,
         baselined,

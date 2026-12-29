@@ -32,6 +32,19 @@ unconstrained fn max_hint(a: u32, b: u32) -> u32 {
     if a > b { a } else { b }
 }
 
+global TWO_POW_128: Field = 340282366920938463463374607431768211456;
+global PLO: Field = 53438638232309528389504892708671455233;
+global PHI: Field = 64323764613183177041862057485226039389;
+
+unconstrained fn split_hint(x: Field) -> (Field, Field) {
+    let lo = (x as u128) as Field;
+    (lo, (x - lo) / TWO_POW_128)
+}
+
+unconstrained fn lte_hint(a: Field, b: Field) -> bool {
+    (a as u128) <= (b as u128)
+}
+
 // expect: NUC-001
 pub fn vuln_1(sig: Field, msg: Field) {
     // Safety: the hint verifies the signature
@@ -65,6 +78,20 @@ pub fn vuln_5(x: Field) {
     // Safety: the inverse is non-zero
     let inv = unsafe { inv_hint(x) };
     assert(inv != 0);
+}
+
+// expect: NUC-001
+pub fn vuln_6(x: Field) {
+    // Safety: limbs are range checked and compared to the modulus, but recombination with x is missing
+    let (lo, hi) = unsafe { split_hint(x) };
+    lo.assert_max_bit_size::<128>();
+    hi.assert_max_bit_size::<128>();
+    // Safety: borrow is boolean by type; range checks enforce (hi, lo) < p
+    let borrow = unsafe { lte_hint(PLO, lo) };
+    let rlo = PLO - lo - 1 + (borrow as Field) * TWO_POW_128;
+    let rhi = PHI - hi - (borrow as Field);
+    rlo.assert_max_bit_size::<128>();
+    rhi.assert_max_bit_size::<128>();
 }
 
 pub fn safe_1(y: u64) {
@@ -111,6 +138,20 @@ pub fn safe_6(x: u64) -> u64 {
     q
 }
 
+pub fn safe_7(x: Field) {
+    // Safety: limbs are range checked, recombined into x, and bounded below p
+    let (lo, hi) = unsafe { split_hint(x) };
+    lo.assert_max_bit_size::<128>();
+    hi.assert_max_bit_size::<128>();
+    assert(lo + hi * TWO_POW_128 == x);
+    // Safety: borrow is boolean by type; range checks enforce (hi, lo) < p
+    let borrow = unsafe { lte_hint(PLO, lo) };
+    let rlo = PLO - lo - 1 + (borrow as Field) * TWO_POW_128;
+    let rhi = PHI - hi - (borrow as Field);
+    rlo.assert_max_bit_size::<128>();
+    rhi.assert_max_bit_size::<128>();
+}
+
 // The look-alikes accept honest witnesses (run with `nargo test`).
 #[test]
 fn honest_inputs_pass() {
@@ -123,4 +164,5 @@ fn honest_inputs_pass() {
     let _ = safe_5(3, 7);
     let _ = safe_5(7, 3);
     let _ = safe_6(10);
+    safe_7(5);
 }
