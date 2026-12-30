@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## Unreleased
+
+- Install with Homebrew: `brew install liam-g/tap/noirspect`. The formula lives in
+  [Liam-G/homebrew-tap](https://github.com/Liam-G/homebrew-tap) and replaces the
+  template in `packaging/homebrew`.
+
 ## 0.4.1 - 2026-12-30
 
 **Upgrade if you use `changed-only` or `--changed-since`.** In 0.4.0 both could
