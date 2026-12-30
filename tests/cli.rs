@@ -275,13 +275,18 @@ fn filter_selects_matching_entry_points_only() {
     );
     assert_eq!(rule_ids(&report), ["NUC-002", "NUC-002"]);
 
-    // Pattern matching no entry points exits cleanly with 0.
-    let none = lint(&corpus, &["--format", "json", "--filter", "does_not_exist"]);
-    assert_eq!(none.status.code(), Some(0));
-    let report: Value = serde_json::from_slice(&none.stdout).unwrap();
-    assert_eq!(report["summary"]["entry_points"], 0);
-    assert_eq!(report["summary"]["findings"], 0);
-    assert!(report["summary"]["entry_points_filtered"].as_u64().unwrap() >= 10);
+    // A pattern that matches no entry point is a mistake, not a clean run.
+    for patterns in [&["does_not_exist"][..], &["vuln_1", "does_not_exist"][..]] {
+        let args: Vec<&str> = patterns.iter().flat_map(|p| ["--filter", p]).collect();
+        let none = lint(&corpus, &args);
+        assert_eq!(none.status.code(), Some(1), "{patterns:?}");
+        assert!(
+            stderr(&none).contains("does_not_exist"),
+            "{}",
+            stderr(&none)
+        );
+        assert!(none.stdout.is_empty());
+    }
 
     // Text output reports how many entry points were filtered out.
     let text_out = lint(&corpus, &["--filter", "vuln_1"]);
@@ -292,92 +297,640 @@ fn filter_selects_matching_entry_points_only() {
     );
 }
 
+/// A division whose remainder is never bounded: NUC-002 on the hint call.
+const UNBOUNDED_DIVISION: &str = "\
+unconstrained fn divmod(n: u32, d: u32) -> (u32, u32) { (n / d, n % d) }
+pub fn divide(n: u32, d: u32) -> u32 {
+    // Safety: recombined below
+    let (q, r) = unsafe { divmod(n, d) };
+    assert(q * d + r == n);
+    q
+}
+";
+const CLEAN: &str = "pub fn double(x: Field) -> Field { x * 2 }\n";
+const CHECK: &str = "\
+pub fn check(n: u32, d: u32, q: u32, r: u32) {
+    assert(q * d + r == n);
+    assert(r < d);
+}
+";
+/// `CHECK` without the remainder bound: the caller's hint is under-constrained.
+const WEAK_CHECK: &str = "\
+pub fn check(n: u32, d: u32, q: u32, r: u32) {
+    assert(q * d + r == n);
+}
+";
+
+/// A binary that divides through a hint and leaves the checking to `check`.
+fn dividing_main(prelude: &str, check: &str) -> String {
+    format!(
+        "{prelude}unconstrained fn divmod(n: u32, d: u32) -> (u32, u32) {{ (n / d, n % d) }}
+fn main(n: u32, d: u32) -> pub u32 {{
+    // Safety: checked by {check}
+    let (q, r) = unsafe {{ divmod(n, d) }};
+    {check}(n, d, q, r);
+    q
+}}
+"
+    )
+}
+
+fn manifest(name: &str, kind: &str, dependencies: &str) -> String {
+    format!("[package]\nname = \"{name}\"\ntype = \"{kind}\"\n[dependencies]\n{dependencies}\n")
+}
+
+fn write(dir: &Path, files: &[(&str, &str)]) {
+    for (name, text) in files {
+        let path = dir.join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+}
+
+fn git(dir: &Path, args: &[&str]) {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["-c", "protocol.file.allow=always"])
+        .args(args)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_AUTHOR_NAME", "Test")
+        .env("GIT_AUTHOR_EMAIL", "test@example.com")
+        .env("GIT_COMMITTER_NAME", "Test")
+        .env("GIT_COMMITTER_EMAIL", "test@example.com")
+        .output()
+        .expect("run git");
+    assert!(out.status.success(), "git {args:?}: {}", stderr(&out));
+}
+
+fn commit_all(dir: &Path) {
+    if !dir.join(".git").exists() {
+        git(dir, &["init", "-q"]);
+    }
+    git(dir, &["add", "-A"]);
+    git(dir, &["commit", "-qm", "commit"]);
+}
+
+fn stderr(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+/// Lint with JSON output and check the exit code against the findings.
+fn lint_json(dir: &Path, extra: &[&str]) -> Value {
+    let mut args = vec!["--format", "json"];
+    args.extend_from_slice(extra);
+    let out = lint(dir, &args);
+    let report: Value = serde_json::from_slice(&out.stdout)
+        .unwrap_or_else(|e| panic!("{extra:?}: {e}: {}", stderr(&out)));
+    let expected = if rule_ids(&report).is_empty() { 0 } else { 2 };
+    assert_eq!(out.status.code(), Some(expected), "{extra:?}: {report}");
+    report
+}
+
+/// `--changed-since HEAD` must report exactly what a full run does.
+#[track_caller]
+fn assert_change_is_caught(dir: &Path, extra: &[&str], rules: &[&str]) {
+    assert_eq!(rule_ids(&lint_json(dir, extra)), rules, "full run");
+    let changed = [extra, &["--changed-since", "HEAD"]].concat();
+    assert_eq!(rule_ids(&lint_json(dir, &changed)), rules, "changed only");
+}
+
 #[test]
-fn only_file_and_changed_since_filter_before_lowering() {
+fn changed_since_reports_findings_outside_the_changed_file() {
+    // The hint is in main.nr, the assertion that goes away in checks.nr.
+    let dir = tempdir("changed-helper");
+    let main = dividing_main("mod checks;\n", "checks::check");
+    write(
+        &dir,
+        &[
+            ("Nargo.toml", &manifest("app", "bin", "")),
+            ("src/main.nr", &main),
+            ("src/checks.nr", CHECK),
+        ],
+    );
+    commit_all(&dir);
+    assert_change_is_caught(&dir, &[], &[]);
+    write(&dir, &[("src/checks.nr", WEAK_CHECK)]);
+    assert_change_is_caught(&dir, &[], &["NUC-002"]);
+
+    // The hint's own function returns the values, so only its caller, in an
+    // unchanged file, shows the finding.
+    let dir = tempdir("changed-callee");
+    let hints = "unconstrained fn divmod_hint(n: u32, d: u32) -> (u32, u32) { (n / d, n % d) }
+pub fn divmod(n: u32, d: u32) -> (u32, u32) {
+    // Safety: recombined and bounded
+    let (q, r) = unsafe { divmod_hint(n, d) };
+    assert(q * d + r == n);
+    assert(r < d);
+    (q, r)
+}
+";
+    let api = "use crate::hints::divmod;
+pub fn average(total: u32, count: u32) -> u32 {
+    let (q, _) = divmod(total, count);
+    q
+}
+";
+    write(
+        &dir,
+        &[
+            ("Nargo.toml", &manifest("math", "lib", "")),
+            ("src/lib.nr", "mod hints;\nmod api;\n"),
+            ("src/hints.nr", hints),
+            ("src/api.nr", api),
+        ],
+    );
+    commit_all(&dir);
+    let weak = hints.replace("    assert(r < d);\n", "");
+    write(&dir, &[("src/hints.nr", &weak)]);
+    assert_change_is_caught(&dir, &[], &["NUC-002"]);
+
+    // `--only-file` finds it too: the finding is in the file asked for.
+    let only = lint_json(&dir, &["--only-file", "src/hints.nr"]);
+    assert_eq!(rule_ids(&only), ["NUC-002"]);
+}
+
+/// A workspace: `app` (hint) depends on `chk` (assertions); `other` on neither.
+fn workspace(name: &str) -> PathBuf {
+    let dir = tempdir(name);
+    write(
+        &dir,
+        &[
+            (
+                "Nargo.toml",
+                "[workspace]\nmembers = [\"app\", \"chk\", \"other\"]\n",
+            ),
+            (
+                "app/Nargo.toml",
+                &manifest("app", "bin", "chk = { path = \"../chk\" }"),
+            ),
+            ("app/src/main.nr", &dividing_main("", "chk::check")),
+            ("chk/Nargo.toml", &manifest("chk", "lib", "")),
+            ("chk/src/lib.nr", CHECK),
+            ("other/Nargo.toml", &manifest("other", "lib", "")),
+            ("other/src/lib.nr", CLEAN),
+            ("README.md", "circuits\n"),
+        ],
+    );
+    commit_all(&dir);
+    dir
+}
+
+#[test]
+fn changed_since_follows_dependencies() {
+    let dir = workspace("changed-dependency");
+
+    // Nothing that can change a circuit: nothing is analyzed, and the report says so.
+    write(
+        &dir,
+        &[("README.md", "changed\n"), ("app/NOTES.md", "new\n")],
+    );
+    let report = lint_json(&dir, &["--workspace", "--changed-since", "HEAD"]);
+    assert_eq!(report["summary"]["entry_points"], 0);
+    assert_eq!(report["summary"]["packages_skipped"], 3);
+    assert_eq!(
+        report["skipped_packages"],
+        serde_json::json!(["app", "chk", "other"])
+    );
+
+    // A changed dependency affects its dependents, and nothing else.
+    write(&dir, &[("chk/src/lib.nr", WEAK_CHECK)]);
+    assert_change_is_caught(&dir, &["--workspace"], &["NUC-002"]);
+    assert_change_is_caught(&dir.join("app"), &[], &["NUC-002"]);
+    let report = lint_json(&dir, &["--workspace", "--changed-since", "HEAD"]);
+    assert_eq!(report["skipped_packages"], serde_json::json!(["other"]));
+    let text = lint(&dir, &["--workspace", "--changed-since", "HEAD"]);
+    let text = String::from_utf8(text.stdout).unwrap();
+    assert!(text.contains("packages skipped (not in the selected files or changes): other"));
+
+    // The workspace manifest decides what is analyzed at all.
+    git(&dir, &["checkout", "-q", "."]);
+    write(
+        &dir,
+        &[(
+            "Nargo.toml",
+            "[workspace]\nmembers = [\"other\", \"chk\", \"app\"]\n",
+        )],
+    );
+    let report = lint_json(&dir, &["--workspace", "--changed-since", "HEAD"]);
+    assert_eq!(report["summary"]["packages_skipped"], 0);
+}
+
+#[test]
+fn changed_since_counts_manifests_and_submodules() {
+    // Only Nargo.toml changes, from a dependency that checks to one that does not.
+    let dir = tempdir("changed-manifest");
+    let main = dividing_main("", "chk::check");
+    write(
+        &dir,
+        &[
+            (
+                "app/Nargo.toml",
+                &manifest("app", "bin", "chk = { path = \"../v1\" }"),
+            ),
+            ("app/src/main.nr", &main),
+            ("v1/Nargo.toml", &manifest("chk", "lib", "")),
+            ("v1/src/lib.nr", CHECK),
+            ("v2/Nargo.toml", &manifest("chk", "lib", "")),
+            ("v2/src/lib.nr", WEAK_CHECK),
+        ],
+    );
+    commit_all(&dir);
+    let app = dir.join("app");
+    write(
+        &app,
+        &[(
+            "Nargo.toml",
+            &manifest("app", "bin", "chk = { path = \"../v2\" }"),
+        )],
+    );
+    assert_change_is_caught(&app, &[], &["NUC-002"]);
+
+    // Only a submodule moves; git reports its directory, not its files.
+    let dir = tempdir("changed-submodule");
+    let library = dir.join("library");
+    write(
+        &library,
+        &[
+            ("Nargo.toml", &manifest("chk", "lib", "")),
+            ("src/lib.nr", CHECK),
+        ],
+    );
+    commit_all(&library);
+    let app = dir.join("app");
+    write(
+        &app,
+        &[
+            (
+                "Nargo.toml",
+                &manifest("app", "bin", "chk = { path = \"chk\" }"),
+            ),
+            ("src/main.nr", &main),
+        ],
+    );
+    git(&app, &["init", "-q"]);
+    git(
+        &app,
+        &[
+            "submodule",
+            "--quiet",
+            "add",
+            library.to_str().unwrap(),
+            "chk",
+        ],
+    );
+    commit_all(&app);
+    let report = lint_json(&app, &["--changed-since", "HEAD"]);
+    assert_eq!(
+        report["summary"]["packages_skipped"], 1,
+        "unchanged submodule"
+    );
+    write(&app, &[("chk/src/lib.nr", WEAK_CHECK)]);
+    assert_change_is_caught(&app, &[], &["NUC-002"]);
+    git(&app.join("chk"), &["commit", "-qam", "weaken"]);
+    assert_change_is_caught(&app, &[], &["NUC-002"]);
+}
+
+#[test]
+fn changed_since_sees_files_git_does_not_list_plainly() {
+    let dir = tempdir("changed-paths");
+    let package = dir.join("circuité di prova");
+    write(
+        &package,
+        &[
+            ("Nargo.toml", &manifest("p", "lib", "")),
+            ("src/lib.nr", CLEAN),
+        ],
+    );
+    commit_all(&dir);
+    let report = lint_json(&package, &["--changed-since", "HEAD"]);
+    assert_eq!(report["summary"]["packages_skipped"], 1);
+
+    // Quoted by git unless asked for NUL-separated names.
+    write(&package, &[("src/lib.nr", UNBOUNDED_DIVISION)]);
+    assert_change_is_caught(&package, &[], &["NUC-002"]);
+    git(&dir, &["checkout", "-q", "."]);
+
+    // Not tracked yet.
+    write(
+        &package,
+        &[
+            ("src/lib.nr", "mod new;\n"),
+            ("src/new.nr", UNBOUNDED_DIVISION),
+        ],
+    );
+    assert_change_is_caught(&package, &[], &["NUC-002"]);
+
+    // Ignored, so git can never say whether it changed.
+    write(
+        &package,
+        &[
+            (".gitignore", "generated.nr\n"),
+            ("src/lib.nr", "mod generated;\n"),
+        ],
+    );
+    std::fs::rename(package.join("src/new.nr"), package.join("src/generated.nr")).unwrap();
+    commit_all(&dir);
+    assert_change_is_caught(&package, &[], &["NUC-002"]);
+
+    // Outside the repository.
+    let outside = tempdir("changed-outside");
+    write(
+        &outside,
+        &[
+            (
+                "repo/Nargo.toml",
+                &manifest("app", "bin", "chk = { path = \"../chk\" }"),
+            ),
+            ("repo/src/main.nr", &dividing_main("", "chk::check")),
+            ("chk/Nargo.toml", &manifest("chk", "lib", "")),
+            ("chk/src/lib.nr", WEAK_CHECK),
+        ],
+    );
+    commit_all(&outside.join("repo"));
+    assert_change_is_caught(&outside.join("repo"), &[], &["NUC-002"]);
+}
+
+#[test]
+fn changed_since_takes_one_commit_and_no_git_options() {
+    let dir = tempdir("changed-ref");
+    write(
+        &dir,
+        &[
+            ("Nargo.toml", &manifest("p", "lib", "")),
+            ("src/lib.nr", CLEAN),
+        ],
+    );
+    commit_all(&dir);
+    write(&dir, &[("src/lib.nr", UNBOUNDED_DIVISION)]);
+    let written = dir.join("written-by-git");
+    let output_option = format!("--changed-since=--output={}", written.display());
+    for bad in [
+        &output_option,
+        "--changed-since=--cached",
+        "--changed-since=HEAD..HEAD",
+        "--changed-since=no-such-ref",
+        "--changed-since=",
+    ] {
+        let out = lint(&dir, &[bad]);
+        assert_eq!(out.status.code(), Some(1), "{bad}");
+        assert!(stderr(&out).contains("--changed-since"), "{}", stderr(&out));
+    }
+    assert!(!written.exists());
+}
+
+#[test]
+fn changed_since_runs_in_full_when_the_policy_changed() {
+    let dir = workspace("changed-policy");
+    write(&dir, &[("noirspect.toml", "[noirspect]\n")]);
+    commit_all(&dir);
+    let config = dir.join("noirspect.toml");
+    let args = [
+        "--workspace",
+        "--changed-since",
+        "HEAD",
+        "--config",
+        config.to_str().unwrap(),
+    ];
+    let report = lint_json(&dir, &args);
+    assert_eq!(report["summary"]["packages_skipped"], 3);
+    write(
+        &dir,
+        &[("noirspect.toml", "[noirspect]\nenable = [\"NUC-007\"]\n")],
+    );
+    let report = lint_json(&dir, &args);
+    assert_eq!(report["summary"]["packages_skipped"], 0);
+}
+
+#[test]
+fn only_file_narrows_the_report_to_real_files() {
     let dir = tempdir("only-file");
-    std::fs::create_dir_all(dir.join("src")).unwrap();
-    std::fs::write(
-        dir.join("Nargo.toml"),
-        "[package]\nname = \"multi\"\ntype = \"lib\"\n",
-    )
-    .unwrap();
-    std::fs::write(dir.join("src/lib.nr"), "mod a;\nmod b;\n").unwrap();
-    std::fs::write(
-        dir.join("src/a.nr"),
-        "unconstrained fn divmod(n: u32, d: u32) -> (u32, u32) { (n / d, n % d) }\n\
-         pub fn bad_a(n: u32, d: u32) -> u32 {\n\
-             // Safety: missing remainder bound\n\
-             let (q, r) = unsafe { divmod(n, d) };\n\
-             assert(q * d + r == n);\n\
-             q\n\
-         }\n",
-    )
-    .unwrap();
-    std::fs::write(
-        dir.join("src/b.nr"),
-        "unconstrained fn is_zero_hint(x: Field) -> Field { if x == 0 { 1 } else { 0 } }\n\
-         pub fn bad_b(x: Field) -> Field {\n\
-             // Safety: one-sided is-zero\n\
-             let f = unsafe { is_zero_hint(x) };\n\
-             assert(x * f == 0);\n\
-             f\n\
-         }\n",
-    )
-    .unwrap();
+    let is_zero = "unconstrained fn is_zero_hint(x: Field) -> Field { if x == 0 { 1 } else { 0 } }
+pub fn bad_b(x: Field) -> Field {
+    // Safety: one-sided is-zero
+    let f = unsafe { is_zero_hint(x) };
+    assert(x * f == 0);
+    f
+}
+";
+    write(
+        &dir,
+        &[
+            ("Nargo.toml", &manifest("multi", "lib", "")),
+            ("src/lib.nr", "mod a;\nmod b;\n"),
+            ("src/a.nr", UNBOUNDED_DIVISION),
+            ("src/b.nr", is_zero),
+            ("src/unused.nr", CLEAN),
+        ],
+    );
+    assert_eq!(
+        rule_ids(&lint_json(&dir, &["--only-file", "src/a.nr"])),
+        ["NUC-002"]
+    );
+    assert_eq!(
+        rule_ids(&lint_json(&dir, &["--only-file", "src/b.nr"])),
+        ["NUC-004"]
+    );
 
-    // Selecting only src/a.nr analyzes bad_a and skips bad_b.
-    let only_a = lint(&dir, &["--format", "json", "--only-file", "src/a.nr"]);
-    assert_eq!(only_a.status.code(), Some(2));
-    let report: Value = serde_json::from_slice(&only_a.stdout).unwrap();
-    assert_eq!(report["summary"]["entry_points"], 1);
-    assert_eq!(report["summary"]["entry_points_filtered"], 1);
-    assert_eq!(rule_ids(&report), ["NUC-002"]);
+    // A path that selects nothing is a mistake, not a clean run: a typo, a
+    // directory, a file no `mod` declaration reaches; also next to a good one.
+    for wrong in ["src/typo.nr", "src", "src/unused.nr"] {
+        for args in [
+            &["--only-file", wrong][..],
+            &["--only-file", "src/a.nr", "--only-file", wrong][..],
+        ] {
+            let out = lint(&dir, args);
+            assert_eq!(out.status.code(), Some(1), "{args:?}");
+            assert!(stderr(&out).contains(wrong), "{}", stderr(&out));
+        }
+    }
+}
 
-    // Selecting a non-matching path exits cleanly with 0.
-    let unmatched = lint(&dir, &["--format", "json", "--only-file", "src/other.nr"]);
-    assert_eq!(unmatched.status.code(), Some(0));
-    let report: Value = serde_json::from_slice(&unmatched.stdout).unwrap();
-    assert_eq!(report["summary"]["entry_points"], 0);
-    assert_eq!(report["summary"]["findings"], 0);
+#[test]
+fn filter_matches_generic_functions_by_path() {
+    let dir = tempdir("filter-generic");
+    let generic = "unconstrained fn divmod(n: u32, d: u32) -> (u32, u32) { (n / d, n % d) }
+pub fn verify<let N: u32>(xs: [u32; N], d: u32) -> u32 {
+    let mut acc = 0;
+    for i in 0..N {
+        // Safety: recombined below
+        let (q, r) = unsafe { divmod(xs[i], d) };
+        assert(q * d + r == xs[i]);
+        acc += q;
+    }
+    acc
+}
+pub fn caller(xs: [u32; 2], d: u32) -> u32 { verify(xs, d) }
+";
+    // A clean generic function of the same name must not stand in for it.
+    let other = "pub fn verify<let N: u32>(xs: [u32; N]) -> u32 { xs[0] }
+pub fn caller(xs: [u32; 2]) -> u32 { verify(xs) }
+";
+    write(
+        &dir,
+        &[
+            ("Nargo.toml", &manifest("gen", "lib", "")),
+            ("src/lib.nr", "mod a;\nmod my_mod;\n"),
+            ("src/a.nr", other),
+            ("src/my_mod.nr", generic),
+        ],
+    );
+    for pattern in [
+        "my_mod::verify",
+        "gen::my_mod::verify",
+        "*::my_mod::ver*",
+        "verify",
+    ] {
+        let report = lint_json(&dir, &["--filter", pattern]);
+        assert_eq!(rule_ids(&report), ["NUC-002"], "{pattern}");
+    }
 
-    // Verify --changed-since against a real temporary git repo.
-    let git = |args: &[&str]| {
-        let out = Command::new("git")
-            .arg("-C")
-            .arg(&dir)
-            .args(args)
-            .output()
-            .expect("run git");
-        assert!(
-            out.status.success(),
-            "git {:?} failed: {}",
-            args,
-            String::from_utf8_lossy(&out.stderr)
+    // A binary starts from `main` only, so a library path cannot match.
+    let out = lint(&example("vulnerable"), &["--filter", "checks::check"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).contains("--entry all"), "{}", stderr(&out));
+}
+
+#[test]
+fn worker_that_cannot_start_is_an_error() {
+    let dir = tempdir("worker-start");
+    write(
+        &dir,
+        &[
+            ("Nargo.toml", &manifest("p", "lib", "")),
+            ("src/lib.nr", UNBOUNDED_DIVISION),
+            // Too long for any command line, so the worker cannot be started.
+            (
+                "policy.toml",
+                &format!(
+                    "[noirspect]\nfilter = [\"{}divide\"]\n",
+                    "*".repeat(3 << 20)
+                ),
+            ),
+        ],
+    );
+    let policy = dir.join("policy.toml");
+    let args = ["--config", policy.to_str().unwrap()];
+    let out = lint(&dir, &args);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        stderr(&out).contains("cannot start worker"),
+        "{}",
+        stderr(&out)
+    );
+    // The same run without workers finds the bug.
+    let out = lint(&dir, &[&args[..], &["--entry-timeout", "0"]].concat());
+    assert_eq!(out.status.code(), Some(2));
+}
+
+#[test]
+fn filtered_run_does_not_hide_a_new_finding_behind_the_baseline() {
+    let dir = tempdir("filter-baseline");
+    write(
+        &dir,
+        &[
+            ("Nargo.toml", &manifest("p", "lib", "")),
+            ("src/lib.nr", UNBOUNDED_DIVISION),
+        ],
+    );
+    let baseline = dir.join("baseline.json");
+    let baseline = baseline.to_str().unwrap();
+    lint(&dir, &["--format", "json", "--output", baseline]);
+    let accepted = lint_json(&dir, &["--baseline", baseline, "--filter", "divide"]);
+    assert_eq!(accepted["summary"]["baselined"], 1);
+
+    // A second function with the very same hint line, not in the baseline.
+    let copy = UNBOUNDED_DIVISION
+        .replace("divide", "second")
+        .lines()
+        .skip(1)
+        .map(|l| format!("{l}\n"))
+        .collect::<String>();
+    write(
+        &dir,
+        &[("src/lib.nr", &format!("{UNBOUNDED_DIVISION}{copy}"))],
+    );
+    assert_eq!(
+        rule_ids(&lint_json(&dir, &["--baseline", baseline])),
+        ["NUC-002"]
+    );
+    let filtered = lint_json(&dir, &["--baseline", baseline, "--filter", "second"]);
+    assert_eq!(rule_ids(&filtered), ["NUC-002"]);
+}
+
+/// The Action's `args` input is split like a shell would, without expansion.
+#[cfg(unix)]
+#[test]
+fn action_splits_quoted_arguments() {
+    use std::os::unix::fs::PermissionsExt;
+    let action =
+        std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("action.yml")).unwrap();
+    let step = &action[action.find("- name: Run noirspect").unwrap()..];
+    let script: String = step[step.find("run: |\n").unwrap() + 7..]
+        .lines()
+        .take_while(|l| l.is_empty() || l.starts_with("        "))
+        .map(|l| format!("{}\n", l.get(8..).unwrap_or_default()))
+        .collect();
+    let dir = tempdir("action-args");
+    write(
+        &dir,
+        &[
+            (
+                "bin/noirspect",
+                "#!/bin/bash\nprintf '[%s]\\n' \"$@\" > args.txt\n",
+            ),
+            ("vuln_file", ""),
+        ],
+    );
+    let stub = dir.join("bin/noirspect");
+    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let run = |extra: &str| {
+        let _ = std::fs::remove_file(dir.join("args.txt"));
+        let path = format!(
+            "{}:{}",
+            dir.join("bin").display(),
+            std::env::var("PATH").unwrap()
         );
+        let out = Command::new("bash")
+            .args(["--noprofile", "--norc", "-eo", "pipefail", "-c", &script])
+            .current_dir(&dir)
+            .env("PATH", path)
+            .env("RUNNER_TEMP", &dir)
+            .env("GITHUB_OUTPUT", dir.join("output"))
+            .env("PROGRAM_DIR", ".")
+            .env("SARIF_FILE", "out.sarif")
+            .env("CHANGED_ONLY", "false")
+            .env("EXTRA_ARGS", extra)
+            .output()
+            .expect("run the action step");
+        let args = std::fs::read_to_string(dir.join("args.txt")).unwrap_or_default();
+        let extra: Vec<String> = args.lines().skip(7).map(str::to_string).collect();
+        (out.status.code(), extra)
     };
-    git(&["init"]);
-    git(&["config", "user.email", "test@example.com"]);
-    git(&["config", "user.name", "Test"]);
-    git(&["add", "."]);
-    git(&["commit", "-m", "initial"]);
-
-    // No `.nr` files changed since HEAD -> 0 analyzed, exit 0.
-    let clean_diff = lint(&dir, &["--format", "json", "--changed-since", "HEAD"]);
-    assert_eq!(clean_diff.status.code(), Some(0));
-    let report: Value = serde_json::from_slice(&clean_diff.stdout).unwrap();
-    assert_eq!(report["summary"]["entry_points"], 0);
-    assert_eq!(report["summary"]["findings"], 0);
-
-    // Touch only src/b.nr -> only bad_b (NUC-004) is analyzed and reported.
-    let b_path = dir.join("src/b.nr");
-    let b_text = std::fs::read_to_string(&b_path).unwrap();
-    std::fs::write(&b_path, format!("// touched\n{b_text}")).unwrap();
-    let changed_b = lint(&dir, &["--format", "json", "--changed-since", "HEAD"]);
-    assert_eq!(changed_b.status.code(), Some(2));
-    let report: Value = serde_json::from_slice(&changed_b.stdout).unwrap();
-    assert_eq!(report["summary"]["entry_points"], 1);
-    assert_eq!(report["summary"]["entry_points_filtered"], 1);
-    assert_eq!(rule_ids(&report), ["NUC-004"]);
+    assert_eq!(
+        run("--workspace --filter '*::check_*' --only-file \"my circuits/a.nr\""),
+        (
+            Some(0),
+            [
+                "[--workspace]",
+                "[--filter]",
+                "[*::check_*]",
+                "[--only-file]",
+                "[my circuits/a.nr]"
+            ]
+            .map(String::from)
+            .to_vec()
+        )
+    );
+    // No file name expansion, several lines, nothing at all.
+    assert_eq!(
+        run("--filter vuln_*\n--workspace\n").1,
+        ["[--filter]", "[vuln_*]", "[--workspace]"]
+    );
+    assert_eq!(run(""), (Some(0), vec![]));
+    assert_eq!(run("  \n"), (Some(0), vec![]));
+    // An unbalanced quote stops the step instead of dropping arguments.
+    assert_eq!(run("--filter 'oops"), (Some(1), vec![]));
 }
 
 #[test]

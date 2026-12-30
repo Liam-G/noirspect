@@ -36,6 +36,12 @@ pub fn text_report(analysis: &Analysis) -> String {
             analysis.entries_filtered
         ));
     }
+    if !analysis.packages_skipped.is_empty() {
+        lines.push(format!(
+            "packages skipped (not in the selected files or changes): {}",
+            analysis.packages_skipped.join(", ")
+        ));
+    }
     lines.push(format!("findings: {}", analysis.findings.len()));
     if analysis.baselined > 0 {
         lines.push(format!("left out by the baseline: {}", analysis.baselined));
@@ -77,6 +83,10 @@ pub fn text_report(analysis: &Analysis) -> String {
 pub fn json_report(analysis: &Analysis) -> Value {
     let mut summary = serde_json::Map::new();
     summary.insert("packages".into(), json!(analysis.packages.len()));
+    summary.insert(
+        "packages_skipped".into(),
+        json!(analysis.packages_skipped.len()),
+    );
     summary.insert("entry_points".into(), json!(analysis.entries_analyzed));
     summary.insert(
         "entry_points_filtered".into(),
@@ -127,6 +137,7 @@ pub fn json_report(analysis: &Analysis) -> Value {
         "generated_at": now_rfc3339(),
         "summary": summary,
         "packages": analysis.packages,
+        "skipped_packages": analysis.packages_skipped,
         "findings": findings,
         "skipped": analysis.skipped,
     })

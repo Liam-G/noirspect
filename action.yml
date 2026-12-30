@@ -10,13 +10,13 @@ inputs:
     description: Directory containing Nargo.toml.
     default: "."
   args:
-    description: Extra arguments for `noirspect lint`, such as `--workspace` or `--baseline noirspect-baseline.json`.
+    description: "Extra arguments for `noirspect lint`, such as `--workspace` or `--baseline noirspect-baseline.json`. Quotes group words as in a shell; nothing is expanded."
     default: ""
   version:
     description: noirspect release tag to install.
-    default: v0.4.0
+    default: v0.4.1
   changed-only:
-    description: "On pull requests, analyze only `.nr` files changed since the PR base ref (via `--changed-since`). Requires sufficient git history (e.g. `fetch-depth: 0`)."
+    description: "On pull requests, analyze only the packages the pull request can affect: changed packages and those that depend on them (via `--changed-since`). Needs the base commit (`fetch-depth: 0`); without it everything is analyzed."
     default: "false"
   sarif-file:
     description: Where to write the SARIF report.
@@ -87,11 +87,11 @@ runs:
         changed_args=()
         if [ "$CHANGED_ONLY" = "true" ]; then
           ref=""
-          if [ -n "$PR_BASE_SHA" ] && git rev-parse --verify "${PR_BASE_SHA}^{commit}" >/dev/null 2>&1; then
+          if [ -n "$PR_BASE_SHA" ] && git -C "$PROGRAM_DIR" rev-parse --verify "${PR_BASE_SHA}^{commit}" >/dev/null 2>&1; then
             ref="$PR_BASE_SHA"
-          elif [ -n "$PR_BASE_REF" ] && git rev-parse --verify "origin/${PR_BASE_REF}^{commit}" >/dev/null 2>&1; then
+          elif [ -n "$PR_BASE_REF" ] && git -C "$PROGRAM_DIR" rev-parse --verify "origin/${PR_BASE_REF}^{commit}" >/dev/null 2>&1; then
             ref="origin/$PR_BASE_REF"
-          elif [ -n "$PR_BASE_REF" ] && git rev-parse --verify "${PR_BASE_REF}^{commit}" >/dev/null 2>&1; then
+          elif [ -n "$PR_BASE_REF" ] && git -C "$PROGRAM_DIR" rev-parse --verify "${PR_BASE_REF}^{commit}" >/dev/null 2>&1; then
             ref="$PR_BASE_REF"
           fi
           if [ -n "$ref" ]; then
@@ -100,8 +100,15 @@ runs:
             echo "::warning::changed-only requested but PR base ref is unavailable locally (try actions/checkout with fetch-depth: 0); running full analysis."
           fi
         fi
-        # shellcheck disable=SC2086 # EXTRA_ARGS is a list of flags
-        noirspect lint --program-dir "$PROGRAM_DIR" --format sarif --output "$SARIF_FILE" "${changed_args[@]}" $EXTRA_ARGS
+        # xargs splits EXTRA_ARGS at blanks and honours quotes, without expanding anything.
+        extra_args=()
+        args_file="$RUNNER_TEMP/noirspect-args"
+        if ! printf '%s' "$EXTRA_ARGS" | xargs bash -c 'for arg; do printf "%s\0" "$arg"; done' noirspect > "$args_file"; then
+          echo "::error::cannot split the args input; check its quotes"
+          exit 1
+        fi
+        while IFS= read -r -d '' arg; do extra_args+=("$arg"); done < "$args_file"
+        noirspect lint --program-dir "$PROGRAM_DIR" --format sarif --output "$SARIF_FILE" "${changed_args[@]}" "${extra_args[@]}"
         code=$?
         echo "exit-code=$code" >> "$GITHUB_OUTPUT"
         if [ "$code" -eq 1 ]; then exit 1; fi
