@@ -22,8 +22,8 @@ Fixed, incremental and filtered runs:
 - `--only-file` finds problems in the given files that only show from callers in
   other files.
 - `--filter` matches generic functions by their full path, as documented.
-- A `--filter` or `--only-file` that matches nothing exits with `1` instead of
-  `0`.
+- A `--filter`, `--function` or `--only-file` that matches nothing exits with `1`
+  instead of `0`.
 - A worker process that cannot start ends the run with `1` instead of leaving
   its entry points out of a clean report.
 - With `--filter` or `--function`, a new finding on a line that also appears
@@ -50,6 +50,7 @@ Also:
   a look-alike that is new in this version are missed by both tools.
 - The README no longer offers Homebrew as a way to install: the formula in
   `packaging/homebrew` is a template, there is no tap yet.
+- Release binaries carry a build provenance attestation (`gh attestation verify`).
 
 ## 0.4.0 - 2026-12-29
 

@@ -198,7 +198,7 @@ The same as jwt-audit and oidc-audit:
 | Code | Meaning |
 |---:|---|
 | `0` | No finding met the selected severity threshold. |
-| `1` | The command or input was invalid (also a `--filter` or `--only-file` that matches nothing), the package does not compile, or a worker process could not start. |
+| `1` | The command or input was invalid (also a `--filter`, `--function` or `--only-file` that matches nothing), the package does not compile, or a worker process could not start. |
 | `2` | One or more findings met the selected severity threshold. |
 
 ## Configuration

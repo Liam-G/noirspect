@@ -367,7 +367,8 @@ fn load_on_current_thread(options: &LoadOptions) -> Result<WorkspaceSsa, String>
     }
     only_files.check_all_used()?;
     let mut warnings = Vec::new();
-    if !options.filter.is_empty() && (!unmatched.is_empty() || planned_entries == 0) {
+    let selective = options.function_filter.is_some() || !options.filter.is_empty();
+    if selective && (!unmatched.is_empty() || planned_entries == 0) {
         let message = unmatched_filters(options, &loaded.workspace, &unmatched);
         // An unchanged package may hold the entry points the pattern is for.
         if affected.is_some() && packages.iter().any(|p| p.skipped) {
@@ -383,17 +384,20 @@ fn load_on_current_thread(options: &LoadOptions) -> Result<WorkspaceSsa, String>
     })
 }
 
-/// Why `--filter` left nothing to analyze, for the error message.
+/// Why `--filter` or `--function` left nothing to analyze, for the error message.
 fn unmatched_filters(
     options: &LoadOptions,
     workspace: &Workspace,
     unmatched: &BTreeSet<&String>,
 ) -> String {
-    let mut message = if unmatched.is_empty() {
-        "no entry point matches both --function and --filter".to_string()
-    } else {
+    let mut message = if !unmatched.is_empty() {
         let patterns: Vec<String> = unmatched.iter().map(|p| format!("`{p}`")).collect();
         format!("--filter matches no entry point: {}", patterns.join(", "))
+    } else if options.filter.is_empty() {
+        let function = options.function_filter.unwrap_or_default();
+        format!("--function matches no entry point: `{function}`")
+    } else {
+        "no entry point matches both --function and --filter".to_string()
     };
     if options.entry != EntryMode::All && workspace.into_iter().any(Package::is_binary) {
         message += "; binary packages start from `main` only, use --entry all to start from every function";

@@ -275,6 +275,18 @@ fn filter_selects_matching_entry_points_only() {
     );
     assert_eq!(rule_ids(&report), ["NUC-002", "NUC-002"]);
 
+    // So does --function, by exact name.
+    let out = lint(&corpus, &["--format", "json", "--function", "vuln_1"]);
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(rule_ids(&report), ["NUC-002"]);
+    let none = lint(&corpus, &["--function", "vuln"]);
+    assert_eq!(none.status.code(), Some(1));
+    assert!(
+        stderr(&none).contains("--function matches no entry point: `vuln`"),
+        "{}",
+        stderr(&none)
+    );
+
     // A pattern that matches no entry point is a mistake, not a clean run.
     for patterns in [&["does_not_exist"][..], &["vuln_1", "does_not_exist"][..]] {
         let args: Vec<&str> = patterns.iter().flat_map(|p| ["--filter", p]).collect();
