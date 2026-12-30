@@ -251,7 +251,7 @@ fn parallel_jobs_match_a_sequential_run() {
             .collect::<Vec<_>>()
     };
     let sequential = ids("1");
-    assert_eq!(sequential.len(), 7);
+    assert_eq!(sequential.len(), 10);
     assert_eq!(ids("3"), sequential);
 }
 
@@ -700,6 +700,134 @@ fn changed_since_runs_in_full_when_the_policy_changed() {
     );
     let report = lint_json(&dir, &args);
     assert_eq!(report["summary"]["packages_skipped"], 0);
+}
+
+/// Point the link `dir/link` at `target`, relative to the link itself.
+#[cfg(unix)]
+fn link(dir: &Path, link: &str, target: &str) {
+    let link = dir.join(link);
+    let _ = std::fs::remove_file(&link);
+    std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(target, link).unwrap();
+}
+
+/// Both ends of each link are committed; only where the link points changes.
+#[cfg(unix)]
+#[test]
+fn changed_since_follows_links() {
+    let app = |dependency: &str| {
+        manifest(
+            "app",
+            "bin",
+            &format!("chk = {{ path = \"{dependency}\" }}"),
+        )
+    };
+    let main = dividing_main("mod checks;\n", "checks::check");
+    let dir = tempdir("changed-link");
+    write(
+        &dir,
+        &[
+            // The dependency `chk` is a link.
+            (
+                "dep/Nargo.toml",
+                "[workspace]\nmembers = [\"app\", \"other\"]\n",
+            ),
+            ("dep/app/Nargo.toml", &app("../chk")),
+            ("dep/app/src/main.nr", &dividing_main("", "chk::check")),
+            ("dep/other/Nargo.toml", &manifest("other", "lib", "")),
+            ("dep/other/src/lib.nr", CLEAN),
+            ("dep/v1/Nargo.toml", &manifest("chk", "lib", "")),
+            ("dep/v1/src/lib.nr", CHECK),
+            ("dep/v2/Nargo.toml", &manifest("chk", "lib", "")),
+            ("dep/v2/src/lib.nr", WEAK_CHECK),
+            // The member `app` is a link.
+            ("member/Nargo.toml", "[workspace]\nmembers = [\"app\"]\n"),
+            ("member/v1/Nargo.toml", &manifest("app", "bin", "")),
+            ("member/v1/src/main.nr", &main),
+            ("member/v1/src/checks.nr", CHECK),
+            ("member/v2/Nargo.toml", &manifest("app", "bin", "")),
+            ("member/v2/src/main.nr", &main),
+            ("member/v2/src/checks.nr", WEAK_CHECK),
+            // The source directory is a link.
+            ("sources/app/Nargo.toml", &manifest("app", "bin", "")),
+            // The manifest is a link.
+            ("manifest/app/src/main.nr", &dividing_main("", "chk::check")),
+            ("manifest/v1.toml", &app("../../dep/v1")),
+            ("manifest/v2.toml", &app("../../dep/v2")),
+        ],
+    );
+    link(&dir, "dep/chk", "v1");
+    link(&dir, "member/app", "v1");
+    link(&dir, "sources/app/src", "../../member/v1/src");
+    link(&dir, "manifest/app/Nargo.toml", "../v1.toml");
+    commit_all(&dir);
+
+    // Links that did not change do not get in the way of skipping.
+    write(&dir, &[("dep/README.md", "changed\n")]);
+    for (program, packages) in [("dep", 2), ("member", 1), ("sources/app", 1)] {
+        let program = dir.join(program);
+        let report = lint_json(&program, &["--workspace", "--changed-since", "HEAD"]);
+        assert_eq!(report["summary"]["packages_skipped"], packages, "{report}");
+    }
+
+    for (path, target, program) in [
+        ("dep/chk", "v2", "dep"),
+        ("member/app", "v2", "member"),
+        ("sources/app/src", "../../member/v2/src", "sources/app"),
+        ("manifest/app/Nargo.toml", "../v2.toml", "manifest/app"),
+        // The program directory itself is the link.
+        ("member/app", "v2", "member/app"),
+    ] {
+        link(&dir, path, target);
+        assert_change_is_caught(&dir.join(program), &["--workspace"], &["NUC-002"]);
+        git(&dir, &["checkout", "-q", "."]);
+    }
+
+    // Started inside the linked directory, noirspect never sees the link.
+    link(&dir, "member/app", "v2");
+    let out = Command::new(env!("CARGO_BIN_EXE_noirspect"))
+        .args(["lint", "--changed-since", "HEAD"])
+        .current_dir(dir.join("member/app"))
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    git(&dir, &["checkout", "-q", "."]);
+
+    // Git says nothing about links it ignores, here one behind another link.
+    git(&dir, &["rm", "-q", "--cached", "dep/chk"]);
+    write(&dir, &[(".gitignore", "/dep/chk\n/dep/local\n")]);
+    commit_all(&dir);
+    link(&dir, "dep/local", "v2");
+    link(&dir, "dep/chk", "local");
+    assert_change_is_caught(&dir.join("dep"), &["--workspace"], &["NUC-002"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn changed_since_runs_in_full_when_a_link_to_the_policy_changed() {
+    let dir = workspace("changed-policy-link");
+    write(
+        &dir,
+        &[
+            ("lenient.toml", "[noirspect]\nmin-severity = \"high\"\n"),
+            ("strict.toml", "[noirspect]\nmin-severity = \"low\"\n"),
+            (".gitignore", "local.toml\n"),
+        ],
+    );
+    link(&dir, "noirspect.toml", "lenient.toml");
+    link(&dir, "local.toml", "strict.toml");
+    commit_all(&dir);
+    let skipped = |config: &str| {
+        let config = dir.join(config);
+        let args = ["--workspace", "--changed-since", "HEAD", "--config"];
+        let report = lint_json(&dir, &[&args[..], &[config.to_str().unwrap()]].concat());
+        report["summary"]["packages_skipped"].as_u64().unwrap()
+    };
+    assert_eq!(skipped("noirspect.toml"), 3);
+    // Git ignores this link, so it may have pointed elsewhere.
+    assert_eq!(skipped("local.toml"), 0);
+    link(&dir, "noirspect.toml", "strict.toml");
+    assert_eq!(skipped("noirspect.toml"), 0);
 }
 
 #[test]

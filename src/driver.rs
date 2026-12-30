@@ -259,7 +259,7 @@ struct Loaded {
 }
 
 impl Loaded {
-    /// The source files of the workspace and its dependencies, links resolved.
+    /// The source files of the workspace and its dependencies.
     fn source_paths(&self) -> Vec<PathBuf> {
         self.file_manager
             .as_file_map()
@@ -267,7 +267,7 @@ impl Loaded {
             .filter_map(|id| self.file_manager.path(*id))
             // The standard library is built in and has no file.
             .filter(|path| path.is_absolute())
-            .map(|path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf()))
+            .map(Path::to_path_buf)
             .collect()
     }
 }
