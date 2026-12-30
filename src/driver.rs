@@ -507,9 +507,7 @@ impl<'a> PreparedPackage<'a> {
         let functions = crate_functions(&self.context, self.crate_id);
         for func in &functions.concrete {
             if Some(*func) != main {
-                let name = self
-                    .context
-                    .fully_qualified_function_name(&self.crate_id, func);
+                let name = function_path(&self.context, func);
                 if wanted(&mut out, &[&name]) {
                     out.entries.push(entry(name, false, *func, None));
                 }
@@ -1096,10 +1094,17 @@ fn crate_functions(context: &Context, crate_id: CrateId) -> CrateFunctions {
             out.generic
                 .entry(interner.function_name(&func).to_string())
                 .or_default()
-                .push(context.fully_qualified_function_name(&crate_id, &func));
+                .push(function_path(context, &func));
         }
     }
     out
+}
+
+/// The path of `func` in the crate that defines it: a default method that a type
+/// inherits from a trait lives in the crate of the trait.
+fn function_path(context: &Context, func: &FuncId) -> String {
+    let crate_id = context.def_interner.function_module(*func).krate;
+    context.fully_qualified_function_name(&crate_id, func)
 }
 
 /// `main` cannot take references or vectors; such functions are analyzed

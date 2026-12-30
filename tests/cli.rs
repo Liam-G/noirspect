@@ -874,6 +874,65 @@ pub fn bad_b(x: Field) -> Field {
     }
 }
 
+/// A type inherits the default methods of a trait, and those belong to the
+/// crate of the trait: the standard library or a dependency.
+#[test]
+fn inherited_trait_methods_are_no_obstacle() {
+    let dir = tempdir("inherited-methods");
+    write(
+        &dir,
+        &[
+            (
+                "app/Nargo.toml",
+                &manifest("app", "lib", "dep = { path = \"../dep\" }"),
+            ),
+            (
+                "app/src/lib.nr",
+                "use dep::shapes::nested::Shape;
+use std::hash::Hasher;
+
+pub struct Square { side: Field }
+
+impl Shape for Square {
+    fn area(self) -> Field { self.side * self.side }
+}
+
+impl Hasher for Square {
+    fn finish(self) -> Field { self.side }
+    fn write(&mut self, input: Field) { self.side += input; }
+}
+
+pub mod local {
+    pub trait Named {
+        fn name(self) -> Field;
+        fn name_ref(&self) -> Field { (*self).name() }
+    }
+    impl Named for super::Square {
+        fn name(self) -> Field { self.side + 1 }
+    }
+}
+",
+            ),
+            ("dep/Nargo.toml", &manifest("dep", "lib", "")),
+            (
+                "dep/src/lib.nr",
+                "pub mod shapes {
+    pub mod nested {
+        pub trait Shape {
+            fn area(self) -> Field;
+            fn double_area(self) -> Field { self.area() * 2 }
+        }
+    }
+}
+",
+            ),
+        ],
+    );
+    let report = lint_json(&dir.join("app"), &[]);
+    // `area`, `finish` and `name`; the inherited methods have no caller.
+    assert_eq!(report["summary"]["entry_points"], 3, "{report}");
+}
+
 #[test]
 fn filter_matches_generic_functions_by_path() {
     let dir = tempdir("filter-generic");
