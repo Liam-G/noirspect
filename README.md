@@ -16,26 +16,19 @@ and the line of the weak check.
 ## Quick start
 
 Download a prebuilt binary for Linux (x86_64, arm64) or macOS (arm64) from the
-[latest release](https://github.com/Liam-G/noirspect/releases/latest), install
-via Homebrew (see the formula template in
-[`packaging/homebrew/noirspect.rb`](packaging/homebrew/noirspect.rb)), or build
+[latest release](https://github.com/Liam-G/noirspect/releases/latest), or build
 from source with Rust 1.89 or newer. `nargo` is not needed either way:
 noirspect builds the compiler crates of nargo 1.0.0-rc.5 into itself
 (`noirspect --version` names the release).
 
 ```console
-cargo install --locked --git https://github.com/Liam-G/noirspect --tag v0.4.0
+cargo install --locked --git https://github.com/Liam-G/noirspect --tag v0.4.1
 noirspect lint --program-dir examples/vulnerable
 echo $?  # 2: findings were reported
 
 noirspect lint --program-dir examples/fixed
 echo $?  # 0: clean
 ```
-
-For Homebrew tap maintainers, copy
-[`packaging/homebrew/noirspect.rb`](packaging/homebrew/noirspect.rb) into your
-tap repository (`Formula/noirspect.rb`) and fill in the SHA-256 checksums from
-the release `.sha256` files so users can run `brew install Liam-G/tap/noirspect`.
 
 ```text
 [HIGH] NUC-002: Missing remainder bound
@@ -122,13 +115,10 @@ jobs:
       security-events: write
     steps:
       - uses: actions/checkout@v7
-        with:
-          fetch-depth: 0 # needed when changed-only is true
-      - uses: Liam-G/noirspect@v0.4.0
+      - uses: Liam-G/noirspect@v0.4.1
         with:
           program-dir: circuits
           args: --workspace
-          changed-only: "true" # optional: PR-only incremental mode
 ```
 
 The Action downloads the release binary for the runner and checks its SHA-256
@@ -136,26 +126,55 @@ checksum; on other platforms it builds noirspect from source. SARIF paths are
 relative to the directory noirspect runs in, so they resolve in code scanning
 when `program-dir` is a subdirectory.
 
-### Filtering and incremental PR analysis
+### Incremental PR analysis
 
-Large Noir workspaces can take several minutes to lower in full. Narrow a run
-before expensive SSA lowering with repeatable `--filter`, `--only-file`, or
-`--changed-since` flags:
+Large Noir workspaces can take several minutes to analyze in full. On pull
+requests the Action can leave out the packages the change cannot affect:
 
-```console
-# Substring or glob filters on entry point / function paths (repeatable)
-noirspect lint --workspace --filter my_mod::verify --filter '*::check_*'
-
-# Restrict to specific .nr files (skips untouched packages and entry points)
-noirspect lint --workspace --only-file circuits/src/verify.nr
-
-# PR CI: analyze only .nr files changed since origin/main (exits 0 if none)
-noirspect lint --workspace --changed-since origin/main
+```yaml
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0 # the base commit is needed to compare with
+      - uses: Liam-G/noirspect@v0.4.1
+        with:
+          program-dir: circuits
+          args: --workspace
+          changed-only: "true"
 ```
 
-Reports show both `entry points analyzed` and `entry points filtered out` (and
-`summary.entry_points_filtered` in JSON). When no `.nr` files match, noirspect
-exits cleanly with `0`.
+`noirspect lint --workspace --changed-since origin/main` does the same locally.
+
+A finding can appear in a file nobody touched, when an assertion elsewhere is
+removed. So a change selects whole packages: those with a changed `.nr` file or
+`Nargo.toml`, and every package that depends on them, submodules included. They
+are analyzed and reported in full. Uncommitted and untracked files count as
+changes, and so does anything git cannot compare: ignored files and
+dependencies outside the repository. If the workspace manifest, the `--config`
+file, the baseline or a symbolic link in the repository changed, every package is
+analyzed. The reports list the packages that were skipped. When the change
+affects none, noirspect exits with `0`; when git cannot find the commit it exits
+with `1`, and the Action runs in full instead.
+
+Do not use `changed-only` or `--changed-since` with 0.4.0, which could exit
+with `0` although the change had introduced a finding.
+
+### Narrowing a local run
+
+```console
+# Entry points by substring or glob, on their name or path (repeatable)
+noirspect lint --workspace --filter my_mod::verify --filter '*::check_*'
+
+# Only findings that involve these files (repeatable)
+noirspect lint --workspace --only-file circuits/src/verify.nr
+```
+
+These two are for working on one part of a circuit, not for gating CI: what
+they leave out is not reported. `--filter` starts from fewer functions, so it
+misses what only shows from another caller. `--only-file` analyzes the packages
+that contain the files and keeps the findings located in them or pointing to
+them. A pattern or a path that matches nothing is an error (exit code `1`). A
+binary package has one entry point, `main`, unless you add `--entry all`, and
+generic functions are found where they are called.
 
 ### Adopting on existing code
 
@@ -168,7 +187,9 @@ noirspect lint --workspace --baseline noirspect-baseline.json
 
 A finding's fingerprint is its rule, its file and the text of the flagged line,
 so edits elsewhere in the file keep it accepted. Changing the flagged line
-itself makes it a new finding to review.
+itself makes it a new finding to review. Identical lines in one file are told
+apart by counting their findings, which needs a full run: with `--filter` or
+`--function`, a finding on such a line is reported even if it was accepted.
 
 ### Exit codes
 
@@ -177,7 +198,7 @@ The same as jwt-audit and oidc-audit:
 | Code | Meaning |
 |---:|---|
 | `0` | No finding met the selected severity threshold. |
-| `1` | The command or input was invalid, or the package does not compile. |
+| `1` | The command or input was invalid (also a `--filter` or `--only-file` that matches nothing), the package does not compile, or a worker process could not start. |
 | `2` | One or more findings met the selected severity threshold. |
 
 ## Configuration
@@ -200,7 +221,8 @@ baseline = "noirspect-baseline.json"
 noirspect lint --config noirspect.toml
 ```
 
-Explicit options override the file; `--disable` and `--enable` add to it.
+Explicit options override the file; `--disable`, `--enable` and `--filter` add
+to it.
 
 Silence a reviewed finding on the line of the hint call, or the line above it:
 
@@ -216,8 +238,8 @@ let i = unsafe { find_hint(keys, key) };
 A linter is only kept switched on if its findings are usually real, so
 precision is measured from the start.
 
-**Seeded suite.** [`tests/corpus`](tests/corpus) holds 55 vulnerable circuits
-and 50 correct look-alikes, at least 5 of each per rule. `cargo test` requires
+**Seeded suite.** [`tests/corpus`](tests/corpus) holds 60 vulnerable circuits
+and 57 correct look-alikes, at least 5 of each per rule. `cargo test` requires
 every vulnerable circuit to be flagged with exactly its rule, and no
 look-alike to be flagged at all. Both hold.
 
@@ -232,19 +254,24 @@ now vulnerable cases that the rules flag, next to sound look-alikes.
 
 **Mutation recall.** [`scripts/mutation_recall.py`](scripts/mutation_recall.py)
 deletes one assertion at a time from the correct look-alikes of NUC-001 to
-NUC-006 and NUC-009 and checks whether noirspect flags the mutant. Of 79
-mutants, triaged by hand:
+NUC-006 and NUC-009 and checks whether noirspect flags the mutant. Of 89
+mutants, triaged by hand and with the compiler check of nargo 1.0.0-rc.5:
 
 | Outcome | Mutants |
 |---|---:|
-| Flagged by noirspect | 62 |
-| Not under-constrained: the deleted check was redundant (7), or the hint result is returned for the caller to check (1) | 8 |
-| Hint result left with no constraint at all, which the compiler reports | 9 |
-| Missed by both | 0 |
+| Flagged by noirspect | 68 |
+| Not under-constrained: the deleted check was redundant or the value is free by design (7), or the hint result is returned for the caller to check (1) | 8 |
+| Hint result no longer tied to the inputs, reported by the compiler | 3 |
+| Hint result left with no constraint and no use, reported by neither | 8 |
+| Missed by both | 2 |
 
-Of the 71 mutants that are under-constrained, noirspect flags 62 (52 of 64 in
-0.3, 31 of 44 in 0.2, 25 in 0.1), the compiler's own check reports the other 9,
-and 0 are missed by both.
+The compiler reports an unconstrained hint result only if the circuit uses it:
+each of the 8 is reported once the function returns the result. The 2 misses
+are in a look-alike added in 0.4.1, two hints whose sum is fixed: without one of
+the two comparisons between them, another split of the same sum is accepted, and
+no rule looks for that. Earlier versions flagged 62 of 71 under-constrained
+mutants (0.4.0), 52 of 64 (0.3), 31 of 44 (0.2) and 25 (0.1), each on the smaller
+suite of its time.
 
 **Real-world runs.** Run with all rules on, including NUC-007, on the Noir
 standard library and every library in Noir's own external-library CI, at the
