@@ -28,10 +28,10 @@ jobs:
             exit 1
           fi
 
-          latest=$(gh api repos/noir-lang/noir/releases?per_page=10 \
-            --jq '[.[] | select(.draft == false)][0].tag_name')
-          release_url=$(gh api repos/noir-lang/noir/releases?per_page=10 \
-            --jq '[.[] | select(.draft == false)][0].html_url')
+          # The newest stable release; the releases list is mostly nightlies.
+          release=$(gh api repos/noir-lang/noir/releases/latest)
+          latest=$(jq -er '.tag_name' <<<"$release")
+          release_url=$(jq -er '.html_url' <<<"$release")
 
           echo "Pinned nargo tag: $pinned"
           echo "Latest nargo tag: $latest"

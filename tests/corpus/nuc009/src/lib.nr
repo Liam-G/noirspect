@@ -99,6 +99,15 @@ pub fn vuln_8(x: u32) -> u32 {
     h
 }
 
+// expect: NUC-009
+pub fn vuln_9(x: u32) -> u32 {
+    // Safety: like vuln_8, subtracting h twice
+    let h = unsafe { half_hint(x) };
+    let once = x - h;
+    let _twice = once - h;
+    h
+}
+
 pub fn safe_1(y: u64) -> u64 {
     // Safety: r * r <= y < (r + 1) * (r + 1) pins the root
     let r = unsafe { sqrt_hint(y) };
@@ -149,6 +158,20 @@ pub fn safe_6(x: u32) -> (u32, u32) {
     (h, rest)
 }
 
+pub fn safe_7(x: u32) {
+    // Safety: rest = x - 2h and 1 - rest may not underflow, so h is x / 2
+    let h = unsafe { half_hint(x) };
+    let rest = x - 2 * h;
+    let _even = 1 - rest;
+}
+
+pub fn safe_8(y: u64) {
+    // Safety: r * r <= y and y - r * r <= 2r, both by checked subtraction
+    let r = unsafe { sqrt_hint(y) };
+    let rest = y - r * r;
+    let _slack = 2 * r - rest;
+}
+
 // The look-alikes accept honest witnesses (run with `nargo test`).
 #[test]
 fn honest_inputs_pass() {
@@ -163,4 +186,8 @@ fn honest_inputs_pass() {
     let _ = safe_5(9);
     let _ = safe_5(8);
     let _ = safe_6(9);
+    safe_7(9);
+    safe_7(8);
+    safe_8(15);
+    safe_8(16);
 }

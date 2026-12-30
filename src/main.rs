@@ -2,6 +2,7 @@
 //! jwt-audit and oidc-audit: 0 clean, 2 findings, 1 usage or operational error.
 
 use clap::{Parser, Subcommand};
+use noirspect::changes::Changes;
 use noirspect::driver::{EntryMode, Worker};
 use noirspect::rules::{RULES, Severity, rule};
 use noirspect::{AnalysisOptions, analyze, report};
@@ -50,8 +51,6 @@ struct LowerArgs {
     function: Option<String>,
     #[arg(long)]
     filter: Vec<String>,
-    #[arg(long)]
-    only_file: Vec<PathBuf>,
 }
 
 #[derive(clap::Args)]
@@ -74,10 +73,11 @@ struct TargetArgs {
     /// Analyze only entry points matching this substring or glob pattern (repeatable)
     #[arg(long, value_name = "PATTERN")]
     filter: Vec<String>,
-    /// Analyze only entry points and files matching this path (repeatable)
+    /// Report only findings that involve this source file (repeatable)
     #[arg(long, value_name = "PATH")]
     only_file: Vec<PathBuf>,
-    /// Analyze only `.nr` files changed since this git ref (via `git diff --name-only`)
+    /// Analyze only packages that changes since this git commit can affect: changed
+    /// packages and those that depend on them
     #[arg(long, value_name = "GIT_REF")]
     changed_since: Option<String>,
 }
@@ -185,47 +185,6 @@ fn rule_ids(ids: &[String]) -> Result<Vec<&'static str>, String> {
         .collect()
 }
 
-fn changed_nr_files(program_dir: &Path, git_ref: &str) -> Result<Vec<PathBuf>, String> {
-    let base_dir = if program_dir.is_dir() {
-        program_dir
-    } else {
-        Path::new(".")
-    };
-    let top = std::process::Command::new("git")
-        .arg("-C")
-        .arg(base_dir)
-        .args(["rev-parse", "--show-toplevel"])
-        .output()
-        .map_err(|e| format!("cannot run git for --changed-since: {e}"))?;
-    if !top.status.success() {
-        let stderr = String::from_utf8_lossy(&top.stderr);
-        return Err(format!(
-            "--changed-since requires a git repository: {}",
-            stderr.trim()
-        ));
-    }
-    let repo_root = PathBuf::from(String::from_utf8_lossy(&top.stdout).trim());
-    let diff = std::process::Command::new("git")
-        .arg("-C")
-        .arg(&repo_root)
-        .args(["diff", "--name-only", git_ref, "--", "*.nr"])
-        .output()
-        .map_err(|e| format!("cannot run git diff for --changed-since: {e}"))?;
-    if !diff.status.success() {
-        let stderr = String::from_utf8_lossy(&diff.stderr);
-        return Err(format!(
-            "git diff --name-only {git_ref} failed: {}",
-            stderr.trim()
-        ));
-    }
-    Ok(String::from_utf8_lossy(&diff.stdout)
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .map(|rel| repo_root.join(rel))
-        .collect())
-}
-
 fn options(target: &TargetArgs, policy: &Policy) -> Result<AnalysisOptions, String> {
     let mut options = AnalysisOptions::new(&target.program_dir);
     options.package = target.package.clone();
@@ -233,13 +192,12 @@ fn options(target: &TargetArgs, policy: &Policy) -> Result<AnalysisOptions, Stri
     options.entry = target.entry.or(policy.entry).unwrap_or(EntryMode::Auto);
     options.function = target.function.clone();
     options.filter = [policy.filter.clone(), target.filter.clone()].concat();
-    if !target.only_file.is_empty() || target.changed_since.is_some() {
-        let mut files = target.only_file.clone();
-        if let Some(git_ref) = target.changed_since.as_deref() {
-            files.extend(changed_nr_files(&target.program_dir, git_ref)?);
-        }
-        options.only_files = Some(files);
-    }
+    options.only_files = target.only_file.clone();
+    options.changes = target
+        .changed_since
+        .as_deref()
+        .map(|git_ref| Changes::since(&target.program_dir, git_ref))
+        .transpose()?;
     Ok(options)
 }
 
@@ -293,11 +251,20 @@ fn lint(args: &LintArgs) -> Result<ExitCode, String> {
             jobs,
         });
     }
-    if let Some(path) = args.baseline.as_deref().or(policy.baseline.as_deref()) {
+    let baseline = args.baseline.as_deref().or(policy.baseline.as_deref());
+    if let Some(path) = baseline {
         options.baseline = load_baseline(path)?;
+    }
+    if let Some(changes) = &mut options.changes {
+        for path in args.config.as_deref().into_iter().chain(baseline) {
+            changes.depend_on(path);
+        }
     }
 
     let analysis = analyze(&options)?;
+    for warning in &analysis.warnings {
+        eprintln!("noirspect: warning: {warning}");
+    }
     let rendered = report::render(&analysis, format);
     match &args.output {
         Some(path) => std::fs::write(path, rendered)
@@ -359,7 +326,8 @@ fn print_ssa(target: &TargetArgs) -> Result<ExitCode, String> {
         entry: options.entry,
         function_filter: options.function.as_deref(),
         filter: &options.filter,
-        only_files: options.only_files.as_deref(),
+        only_files: &options.only_files,
+        changes: options.changes.as_ref(),
         worker: None,
     })?;
     for package in &workspace.packages {
@@ -393,7 +361,6 @@ fn main() -> ExitCode {
             args.entry,
             args.function.as_deref(),
             &args.filter,
-            (!args.only_file.is_empty()).then_some(args.only_file.as_slice()),
         )
         .map(|()| ExitCode::SUCCESS),
     };

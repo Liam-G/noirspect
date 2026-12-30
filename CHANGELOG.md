@@ -2,6 +2,56 @@
 
 All notable changes to this project will be documented in this file.
 
+## 0.4.1 - 2026-12-30
+
+**Upgrade if you use `changed-only` or `--changed-since`.** In 0.4.0 both could
+hide findings: a pull request that removed an assertion could pass with exit
+code `0` although a full run reported a high-severity finding. If you relied on
+them with 0.4.0, run `noirspect lint --workspace` once in full.
+
+Fixed, incremental and filtered runs:
+
+- `--changed-since` and the Action's `changed-only` now select every package the
+  change can affect, dependents included, and analyze and report it in full.
+  0.4.0 dropped findings located in unchanged files, never started from
+  functions in unchanged files, and did not notice changes to `Nargo.toml`,
+  submodules, untracked files and paths with non-ASCII characters. A changed
+  policy file, baseline or symbolic link makes the run a full one.
+- `--changed-since` takes one commit. Git options and ranges (`A..B`) are
+  rejected; 0.4.0 passed `--output=FILE` on to git.
+- `--only-file` finds problems in the given files that only show from callers in
+  other files.
+- `--filter` matches generic functions by their full path, as documented.
+- A `--filter`, `--function` or `--only-file` that matches nothing exits with `1`
+  instead of `0`.
+- A worker process that cannot start ends the run with `1` instead of leaving
+  its entry points out of a clean report.
+- With `--filter` or `--function`, a new finding on a line that also appears
+  elsewhere in the file is no longer taken for the one in the baseline.
+- The Action's `args` input honours quotes, and does not expand `*`.
+- Reports list the packages that were skipped (`skipped_packages` and
+  `summary.packages_skipped` in JSON).
+
+Fixed, false positives that 0.4.0 introduced on sound circuits:
+
+- NUC-001 no longer flags hints tied to an input by checked subtractions.
+- NUC-003 reads upper bounds written as `hi <= C`, `C - hi` or a range check of
+  `C - hi`, and stays quiet when the high limbs are bounded together.
+- NUC-009 takes the direction of a checked subtraction from the whole
+  difference, so `1 - (x - 2 * h)` and `2 * r - (y - r * r)` count as the second
+  bound.
+
+Also:
+
+- The nargo-watch workflow compares with the latest stable release instead of
+  the latest nightly.
+- The recall table in the README was measured again with nargo 1.0.0-rc.5. The
+  compiler reports fewer of the mutants than the table said, and two mutants of
+  a look-alike that is new in this version are missed by both tools.
+- The README no longer offers Homebrew as a way to install: the formula in
+  `packaging/homebrew` is a template, there is no tap yet.
+- Release binaries carry a build provenance attestation (`gh attestation verify`).
+
 ## 0.4.0 - 2026-12-29
 
 - Add incremental and filtered analysis flags for fast local iteration and PR CI:

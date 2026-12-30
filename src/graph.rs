@@ -242,6 +242,8 @@ pub struct Graph<'a> {
     boolean_checked: std::cell::OnceCell<HashSet<Val>>,
     returned_values: std::cell::OnceCell<HashSet<Val>>,
     is_hint_call: HashSet<usize>,
+    /// Instructions whose checks only hold when a condition does.
+    conditional: HashSet<usize>,
 }
 
 const LINEAR_MAX_TERMS: usize = 512;
@@ -265,6 +267,7 @@ impl<'a> Graph<'a> {
             boolean_checked: Default::default(),
             returned_values: Default::default(),
             is_hint_call: HashSet::new(),
+            conditional: HashSet::new(),
         };
         for (id, typ) in &program.global_types {
             graph.types.insert(
@@ -281,7 +284,17 @@ impl<'a> Graph<'a> {
                 graph.leaves.insert(*val, Leaves::single(Leaf::Input(*val)));
             }
         }
+        // Control flow is flattened into one block; if some is left, only the
+        // first block certainly runs.
+        let certain = func.blocks.first().map_or(0, |b| b.instructions.len());
+        let mut under_condition = false;
         for idx in 0..graph.instrs.len() {
+            if let Kind::EnableSideEffects(condition) = &graph.instrs[idx].kind {
+                under_condition = condition.constant().is_none_or(|c| c.is_zero());
+            }
+            if under_condition || idx >= certain {
+                graph.conditional.insert(idx);
+            }
             graph.visit(program, idx);
         }
         graph
@@ -579,7 +592,8 @@ impl<'a> Graph<'a> {
     }
 
     /// The tightest inclusive upper bound proven by the value's type, a range
-    /// check, an asserted `x < C` comparison, or an array bounds check.
+    /// check, an asserted comparison with a constant, a constant it is
+    /// subtracted from, or an array bounds check.
     pub fn proven_max(&self, v: Val) -> Option<BigInt> {
         let mut best: Option<BigInt> = None;
         let mut consider = |max: BigInt| {
@@ -590,7 +604,9 @@ impl<'a> Graph<'a> {
         };
         let bits_max = |bits: u32| (BigInt::one() << bits) - BigInt::one();
         let mut current = Some(v);
+        let mut same_value = Vec::new();
         while let Some(value) = current {
+            same_value.push(value);
             if let Some(bits) = self.type_of(value).and_then(int_bits) {
                 consider(bits_max(bits));
             }
@@ -630,11 +646,80 @@ impl<'a> Graph<'a> {
                 }
             }
         }
+        // `C - x` in `n` bits: a larger `x` would wrap around to at least
+        // `p + C - max`, which does not fit when `max + 2^n <= p + C`.
+        for value in same_value {
+            for idx in self.uses.get(&value).into_iter().flatten() {
+                if let Some((limit, bits)) = self.range_checked_difference(*idx, value)
+                    && best
+                        .as_ref()
+                        .is_some_and(|max| max + (BigInt::one() << bits) <= bn254_modulus() + limit)
+                {
+                    best = best.map(|max| max.min(limit.clone()));
+                }
+            }
+        }
         best
     }
 
-    /// The tightest inclusive upper bound `C - 1` when instruction `idx` is an
-    /// asserted `value < C` or a bounds-checked read from a fixed-size scalar array.
+    /// `C` and `n` when instruction `idx` is the `Field` difference `C - value`
+    /// and that difference is range checked to `n` bits.
+    pub fn range_checked_difference(&self, idx: usize, value: Val) -> Option<(&'a BigInt, u32)> {
+        let instr = self.instrs[idx];
+        let Kind::Binary {
+            op: BinOp::Sub,
+            lhs: Operand::Const { value: limit, .. },
+            rhs: Operand::Val(x),
+            ..
+        } = &instr.kind
+        else {
+            return None;
+        };
+        let result = instr.results.first()?;
+        if *x != value || limit.is_negative() || self.type_of(*result) != Some("Field") {
+            return None;
+        }
+        let checks = self.uses.get(result).into_iter().flatten();
+        let bits = checks.filter_map(|i| match &self.instrs[*i].kind {
+            Kind::RangeCheck { bits, .. } => Some(*bits),
+            _ => None,
+        });
+        Some((limit, bits.min()?))
+    }
+
+    /// The operands of `a - b` on unsigned integers, which fails when `a < b`.
+    pub fn checked_subtraction(&self, idx: usize) -> Option<(&'a Operand, &'a Operand)> {
+        let instr = self.instrs[idx];
+        let Kind::Binary {
+            op: BinOp::Sub,
+            unchecked: false,
+            lhs,
+            rhs,
+        } = &instr.kind
+        else {
+            return None;
+        };
+        let typ = self.type_of(*instr.results.first()?)?;
+        (typ.starts_with('u') && int_bits(typ).is_some_and(|bits| bits > 1)).then_some((lhs, rhs))
+    }
+
+    /// What the circuit asserts the boolean `v` to be, if it does.
+    fn asserted(&self, v: Val) -> Option<bool> {
+        let uses = self.uses.get(&v).into_iter().flatten();
+        uses.filter_map(|i| match &self.instrs[*i].kind {
+            Kind::Constrain {
+                lhs: Operand::Val(value),
+                rhs,
+                ..
+            } if *value == v => rhs.constant().map(|c| !c.is_zero()),
+            _ => None,
+        })
+        .next()
+    }
+
+    /// The inclusive upper bound instruction `idx` proves for `value`: an
+    /// asserted `value < C` or `value <= C`, a checked `C - value`, or a
+    /// bounds-checked read from a fixed-size scalar array.
     fn asserted_below_max(&self, idx: usize, value: Val) -> Option<BigInt> {
         let instr = self.instrs[idx];
         if let Kind::ArrayGet {
@@ -649,27 +734,37 @@ impl<'a> Graph<'a> {
             let len = array_len(typ).filter(|len| *len > 0 && scalar)?;
             return (*index == value).then(|| BigInt::from(len - 1));
         }
-        let Kind::Binary {
-            op: BinOp::Lt,
-            lhs: Operand::Val(x),
-            rhs: Operand::Const { value: limit, .. },
-            ..
-        } = &instr.kind
-        else {
-            return None;
-        };
-        let result = instr.results.first()?;
-        let asserted = self.uses.get(result).into_iter().flatten().any(|i| {
-            matches!(&self.instrs[*i].kind, Kind::Constrain { lhs: Operand::Val(r), rhs, .. }
-                if r == result && rhs.constant().is_some_and(|c| !c.is_zero()))
-        });
-        (*x == value && asserted && limit.is_positive()).then(|| limit - BigInt::one())
+        let result = *instr.results.first()?;
+        match &instr.kind {
+            Kind::Binary {
+                op: BinOp::Lt,
+                lhs: Operand::Val(x),
+                rhs: Operand::Const { value: limit, .. },
+                ..
+            } => (*x == value && self.asserted(result) == Some(true) && limit.is_positive())
+                .then(|| limit - BigInt::one()),
+            // `value <= C` is compiled to `C < value` asserted false.
+            Kind::Binary {
+                op: BinOp::Lt,
+                lhs: Operand::Const { value: limit, .. },
+                rhs: Operand::Val(x),
+                ..
+            } => {
+                let unsigned = self.type_of(value).is_some_and(|t| t.starts_with('u'));
+                (*x == value && unsigned && self.asserted(result) == Some(false))
+                    .then(|| limit.clone())
+            }
+            _ => match self.checked_subtraction(idx)? {
+                (Operand::Const { value: limit, .. }, Operand::Val(x)) => {
+                    (*x == value && !self.conditional.contains(&idx)).then(|| limit.clone())
+                }
+                _ => None,
+            },
+        }
     }
 
-    /// The bits `value` fits in when instruction `idx` is `value < C` for a
-    /// constant `C` and the comparison is asserted true, as in the bounds
-    /// check of a read from a fixed-size table, or when it reads an array of
-    /// `C` scalars at index `value`, which ACIR bounds checks itself.
+    /// The bits `value` fits in when instruction `idx` bounds it, see
+    /// [`Self::asserted_below_max`].
     fn asserted_below(&self, idx: usize, value: Val) -> Option<u32> {
         self.asserted_below_max(idx, value)
             .map(|max| max.bits() as u32)
@@ -928,6 +1023,15 @@ impl<'a> Graph<'a> {
                 _ => None,
             })
     }
+}
+
+/// BN254 scalar field modulus `p`.
+pub fn bn254_modulus() -> BigInt {
+    BigInt::parse_bytes(
+        b"21888242871839275222246405745257275088548364400416034343698204186575808495617",
+        10,
+    )
+    .expect("valid BN254 modulus")
 }
 
 /// Ratio `hi / lo` rounded up, as a bit width when it is a power of two.

@@ -7,7 +7,8 @@
 //! circuits. With a [`Worker`], lowering runs in child processes so a single
 //! slow entry can be abandoned after a time budget instead of stalling the run.
 
-use fm::{FileId, FileManager};
+use crate::changes::{Changes, source_dir};
+use fm::FileManager;
 use nargo::package::Package;
 use nargo::workspace::Workspace;
 use nargo::{insert_all_files_for_workspace_into_file_manager, parse_all, prepare_package};
@@ -25,7 +26,8 @@ use noirc_frontend::hir::{CheckedContext, Context, ParsedFiles};
 use noirc_frontend::monomorphization::monomorphize;
 use noirc_frontend::node_interner::FuncId;
 use noirc_frontend::token::FunctionAttributeKind;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::{OsStr, OsString};
 use std::io::{BufRead, BufReader, Write};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
@@ -68,12 +70,14 @@ pub struct PackageSsa {
     pub name: String,
     pub root: PathBuf,
     pub entries: Vec<EntrySsa>,
-    /// Entry points skipped because of `--function`, `--filter`, `--only-file`, or `--changed-since`.
+    /// Entry points skipped because of `--function` or `--filter`.
     pub entries_filtered: usize,
     /// Source files of this package (not dependencies).
     pub sources: Vec<SourceFile>,
-    /// When file filtering is active, the `display` paths of this package that matched.
-    pub matched_files: Option<BTreeSet<String>>,
+    /// Report only findings that involve these files (`display` paths).
+    pub only_files: Option<BTreeSet<String>>,
+    /// Not looked at: `--only-file` and `--changed-since` select other packages.
+    pub skipped: bool,
 }
 
 pub struct SourceFile {
@@ -87,6 +91,8 @@ pub struct SourceFile {
 pub struct WorkspaceSsa {
     pub root: PathBuf,
     pub packages: Vec<PackageSsa>,
+    /// Things the user should know that are neither findings nor errors.
+    pub warnings: Vec<String>,
 }
 
 /// Lower entries in child processes running `exe __lower …`, with a time budget per entry.
@@ -106,8 +112,10 @@ pub struct LoadOptions<'a> {
     pub function_filter: Option<&'a str>,
     /// Substring or glob patterns matching entry point names or `package::entry` paths.
     pub filter: &'a [String],
-    /// When `Some`, restrict analysis to these source file paths (empty = nothing matches).
-    pub only_files: Option<&'a [PathBuf]>,
+    /// Report only findings that involve these source files (empty = all files).
+    pub only_files: &'a [PathBuf],
+    /// Analyze only the packages these changes can affect.
+    pub changes: Option<&'a Changes>,
     pub worker: Option<Worker>,
 }
 
@@ -147,103 +155,75 @@ fn glob_match(pattern: &str, text: &str) -> bool {
     pi == p.len()
 }
 
-fn normalize_rel(path: &str) -> String {
-    let s = path.replace('\\', "/");
-    s.strip_prefix("./").unwrap_or(&s).to_string()
+/// The files named by `--only-file`, and whether each of them selected something.
+struct OnlyFiles<'a> {
+    /// Each path as given, with the files it can mean.
+    paths: Vec<(&'a PathBuf, Vec<PathBuf>)>,
+    used: BTreeSet<usize>,
 }
 
-struct FileFilter {
-    active: bool,
-    canonical: HashSet<PathBuf>,
-    relative: HashSet<String>,
-}
-
-impl FileFilter {
-    fn new(only_files: Option<&[PathBuf]>, workspace_root: &Path, program_dir: &Path) -> Self {
-        let Some(files) = only_files else {
-            return FileFilter {
-                active: false,
-                canonical: HashSet::new(),
-                relative: HashSet::new(),
-            };
-        };
-        let mut canonical = HashSet::new();
-        let mut relative = HashSet::new();
-        for path in files {
-            relative.insert(normalize_rel(&path.to_string_lossy()));
-            for candidate in [
-                path.to_path_buf(),
+impl<'a> OnlyFiles<'a> {
+    /// Paths are relative to the working directory, the workspace or `program_dir`.
+    fn new(paths: &'a [PathBuf], workspace_root: &Path, program_dir: &Path) -> Self {
+        let candidates = |path: &PathBuf| {
+            [
+                path.clone(),
                 workspace_root.join(path),
                 program_dir.join(path),
-            ] {
-                if let Ok(abs) = candidate.canonicalize() {
-                    if let Ok(rel) = abs.strip_prefix(workspace_root) {
-                        relative.insert(normalize_rel(&rel.to_string_lossy()));
-                    }
-                    canonical.insert(abs);
+            ]
+            .iter()
+            .filter_map(|p| p.canonicalize().ok())
+            .collect()
+        };
+        OnlyFiles {
+            paths: paths.iter().map(|p| (p, candidates(p))).collect(),
+            used: BTreeSet::new(),
+        }
+    }
+
+    /// Cheap check before the package is compiled.
+    fn select(&self, package: &Package) -> bool {
+        source_dir(package).is_some_and(|dir| {
+            self.paths
+                .iter()
+                .flat_map(|(_, files)| files)
+                .any(|f| f.starts_with(&dir))
+        })
+    }
+
+    /// The `display` paths of the sources that were asked for.
+    fn matching(&mut self, workspace_root: &Path, sources: &[SourceFile]) -> BTreeSet<String> {
+        let mut matching = BTreeSet::new();
+        for source in sources {
+            let Ok(file) = workspace_root.join(&source.display).canonicalize() else {
+                continue;
+            };
+            for (i, (_, files)) in self.paths.iter().enumerate() {
+                if files.contains(&file) {
+                    self.used.insert(i);
+                    matching.insert(source.display.clone());
                 }
             }
         }
-        FileFilter {
-            active: true,
-            canonical,
-            relative,
-        }
+        matching
     }
 
-    fn is_active(&self) -> bool {
-        self.active
-    }
-
-    fn is_empty(&self) -> bool {
-        self.active && self.canonical.is_empty() && self.relative.is_empty()
-    }
-
-    fn matches(&self, path: &Path, display: &str) -> bool {
-        if !self.active {
-            return true;
+    /// A path that selects nothing would otherwise look like a clean result.
+    fn check_all_used(&self) -> Result<(), String> {
+        let unused: Vec<String> = self
+            .paths
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !self.used.contains(i))
+            .map(|(_, (path, _))| path.display().to_string())
+            .collect();
+        if unused.is_empty() {
+            return Ok(());
         }
-        if self.relative.contains(&normalize_rel(display)) {
-            return true;
-        }
-        if let Ok(abs) = path.canonicalize()
-            && self.canonical.contains(&abs)
-        {
-            return true;
-        }
-        self.canonical.contains(path)
-    }
-
-    /// Cheap pre-check before `check_crate` so untouched workspace packages are skipped.
-    fn package_may_match(&self, package: &Package, workspace_root: &Path) -> bool {
-        if !self.active {
-            return true;
-        }
-        if self.is_empty() {
-            return false;
-        }
-        let pkg_root = package
-            .root_dir
-            .canonicalize()
-            .unwrap_or_else(|_| package.root_dir.clone());
-        if self.canonical.iter().any(|p| p.starts_with(&pkg_root)) {
-            return true;
-        }
-        let pkg_prefix = package
-            .root_dir
-            .strip_prefix(workspace_root)
-            .ok()
-            .map(|p| normalize_rel(&p.to_string_lossy()))
-            .filter(|s| !s.is_empty());
-        self.relative.iter().any(|rel| {
-            if pkg_root.join(rel).exists() {
-                return true;
-            }
-            match &pkg_prefix {
-                Some(prefix) => rel == prefix || rel.starts_with(&format!("{prefix}/")),
-                None => false,
-            }
-        })
+        Err(format!(
+            "--only-file matches no source file of the analyzed packages: {} (give the path of a `.nr` file that a `mod` declaration reaches)",
+            unused.join(", ")
+        ))
     }
 }
 
@@ -276,6 +256,20 @@ struct Loaded {
     workspace: Workspace,
     file_manager: Arc<FileManager>,
     parsed_files: Arc<ParsedFiles>,
+}
+
+impl Loaded {
+    /// The source files of the workspace and its dependencies.
+    fn source_paths(&self) -> Vec<PathBuf> {
+        self.file_manager
+            .as_file_map()
+            .all_file_ids()
+            .filter_map(|id| self.file_manager.path(*id))
+            // The standard library is built in and has no file.
+            .filter(|path| path.is_absolute())
+            .map(Path::to_path_buf)
+            .collect()
+    }
 }
 
 fn load_workspace(program_dir: &Path, package: Option<&str>, all: bool) -> Result<Loaded, String> {
@@ -313,74 +307,110 @@ fn load_on_current_thread(options: &LoadOptions) -> Result<WorkspaceSsa, String>
         .program_dir
         .canonicalize()
         .unwrap_or_else(|_| options.program_dir.to_path_buf());
-    let file_filter = FileFilter::new(options.only_files, &loaded.workspace.root_dir, &program_dir);
+    let root = &loaded.workspace.root_dir;
+    let affected = options
+        .changes
+        .map(|changes| changes.affected(&loaded.workspace, &loaded.source_paths()));
+    let mut only_files = OnlyFiles::new(options.only_files, root, &program_dir);
     let mut packages = Vec::new();
+    let mut unmatched: BTreeSet<&String> = options.filter.iter().collect();
+    let mut planned_entries = 0;
     for package in &loaded.workspace {
-        if !file_filter.package_may_match(package, &loaded.workspace.root_dir) {
+        // A changed package is reported in full: a change in one file can
+        // weaken a hint in another.
+        let whole = match &affected {
+            Some(affected) => affected.contains(&package.root_dir),
+            None => options.only_files.is_empty(),
+        };
+        if !whole && !only_files.select(package) {
             packages.push(PackageSsa {
                 name: package.name.to_string(),
                 root: package.root_dir.clone(),
                 entries: Vec::new(),
                 entries_filtered: 0,
                 sources: Vec::new(),
-                matched_files: Some(BTreeSet::new()),
+                only_files: None,
+                skipped: true,
             });
             continue;
         }
         let planning = std::time::Instant::now();
         let mut prepared = PreparedPackage::new(&loaded, package)?;
-        let planned = prepared.plan(
-            options.entry,
-            options.function_filter,
-            options.filter,
-            &file_filter,
-        );
+        let planned = prepared.plan(options.entry, options.function_filter, options.filter);
         // A worker checks and plans the package again before its first entry,
         // which on large crates takes longer than one entry's budget.
         let startup = planning.elapsed() * 3 + Duration::from_secs(30);
-        let entries = if planned.entries.is_empty() {
-            Vec::new()
-        } else {
-            match &options.worker {
-                None => planned
-                    .entries
-                    .iter()
-                    .map(|entry| prepared.lower_entry(entry))
-                    .collect(),
-                Some(worker) => {
-                    lower_in_workers(worker, options, package, &planned.entries, startup)
-                }
-            }
-        };
+        unmatched.retain(|pattern| !planned.matched_filters.contains(*pattern));
+        planned_entries += planned.entries.len();
+        // Every requested file is marked as found, also in a whole package.
         let sources = prepared.sources();
-        let matched_files = file_filter.is_active().then(|| {
-            sources
+        let matching = only_files.matching(root, &sources);
+        let entries = match &options.worker {
+            _ if planned.entries.is_empty() => Vec::new(),
+            None => planned
+                .entries
                 .iter()
-                .filter(|s| {
-                    let full = loaded.workspace.root_dir.join(&s.display);
-                    file_filter.matches(&full, &s.display)
-                })
-                .map(|s| s.display.clone())
-                .collect()
-        });
+                .map(|entry| prepared.lower_entry(entry))
+                .collect(),
+            Some(worker) => lower_in_workers(worker, options, package, &planned.entries, startup)
+                .map_err(|e| format!("package `{}`: {e}", package.name))?,
+        };
         packages.push(PackageSsa {
             name: package.name.to_string(),
             root: package.root_dir.clone(),
             entries,
             entries_filtered: planned.filtered,
             sources,
-            matched_files,
+            only_files: (!whole).then_some(matching),
+            skipped: false,
         });
     }
+    only_files.check_all_used()?;
+    let mut warnings = Vec::new();
+    let selective = options.function_filter.is_some() || !options.filter.is_empty();
+    if selective && (!unmatched.is_empty() || planned_entries == 0) {
+        let message = unmatched_filters(options, &loaded.workspace, &unmatched);
+        // An unchanged package may hold the entry points the pattern is for.
+        if affected.is_some() && packages.iter().any(|p| p.skipped) {
+            warnings.push(message);
+        } else {
+            return Err(message);
+        }
+    }
     Ok(WorkspaceSsa {
-        root: loaded.workspace.root_dir.clone(),
+        root: root.clone(),
         packages,
+        warnings,
     })
 }
 
+/// Why `--filter` or `--function` left nothing to analyze, for the error message.
+fn unmatched_filters(
+    options: &LoadOptions,
+    workspace: &Workspace,
+    unmatched: &BTreeSet<&String>,
+) -> String {
+    let mut message = if !unmatched.is_empty() {
+        let patterns: Vec<String> = unmatched.iter().map(|p| format!("`{p}`")).collect();
+        format!("--filter matches no entry point: {}", patterns.join(", "))
+    } else if options.filter.is_empty() {
+        let function = options.function_filter.unwrap_or_default();
+        format!("--function matches no entry point: `{function}`")
+    } else {
+        "no entry point matches both --function and --filter".to_string()
+    };
+    if options.entry != EntryMode::All && workspace.into_iter().any(Package::is_binary) {
+        message += "; binary packages start from `main` only, use --entry all to start from every function";
+    }
+    message
+}
+
+#[derive(Default)]
 struct PlanResult {
     entries: Vec<PlannedEntry>,
     filtered: usize,
+    /// The `--filter` patterns that match some entry point.
+    matched_filters: BTreeSet<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -428,43 +458,36 @@ impl<'a> PreparedPackage<'a> {
         })
     }
 
-    fn matching_file_ids(&self, file_filter: &FileFilter) -> HashSet<FileId> {
-        let file_manager = &self.loaded.file_manager;
-        self.context
-            .crate_files(&self.crate_id)
-            .iter()
-            .copied()
-            .filter(|file_id| {
-                file_manager.path(*file_id).is_some_and(|path| {
-                    let display = display_name(&self.loaded.workspace.root_dir, path);
-                    file_filter.matches(path, &display)
-                })
-            })
-            .collect()
-    }
-
     fn plan(
         &mut self,
         mode: EntryMode,
         function_filter: Option<&str>,
         filters: &[String],
-        file_filter: &FileFilter,
     ) -> PlanResult {
-        let pkg_name = self.package.name.to_string();
-        let matches_name = |name: &str| {
-            let fn_ok =
-                function_filter.is_none_or(|f| name == f || name.ends_with(&format!("::{f}")));
-            let pattern_ok = filters.is_empty()
-                || filters.iter().any(|p| {
-                    matches_filter_pattern(p, name)
-                        || matches_filter_pattern(p, &format!("{pkg_name}::{name}"))
-                });
-            fn_ok && pattern_ok
-        };
-        let matching_files = if file_filter.is_active() {
-            Some(self.matching_file_ids(file_filter))
-        } else {
-            None
+        let mut out = PlanResult::default();
+        let package = self.package.name.to_string();
+        // Whether an entry point known by `names` is wanted.
+        let wanted = |out: &mut PlanResult, names: &[&str]| {
+            let matches_function = function_filter.is_none_or(|f| {
+                names
+                    .iter()
+                    .any(|name| *name == f || name.ends_with(&format!("::{f}")))
+            });
+            let mut matches_filter = filters.is_empty();
+            for pattern in filters {
+                if names.iter().any(|name| {
+                    matches_filter_pattern(pattern, name)
+                        || matches_filter_pattern(pattern, &format!("{package}::{name}"))
+                }) {
+                    matches_filter = true;
+                    out.matched_filters.insert(pattern.clone());
+                }
+            }
+            let wanted = matches_function && matches_filter;
+            if !wanted {
+                out.filtered += 1;
+            }
+            wanted
         };
         let entry = |name: String, is_main: bool, func: FuncId, instance: Option<FunctionId>| {
             PlannedEntry {
@@ -475,51 +498,22 @@ impl<'a> PreparedPackage<'a> {
             }
         };
         let main = self.context.get_main_function(&self.crate_id);
-        let mut plan = Vec::new();
-        let mut filtered = 0usize;
-        let main_only =
-            mode == EntryMode::Main || (mode == EntryMode::Auto && self.package.is_binary());
-        if main_only {
-            if let Some(main) = main {
-                let file_ok = matching_files.as_ref().is_none_or(|m| !m.is_empty());
-                if file_ok && matches_name("main") {
-                    plan.push(entry("main".to_string(), true, main, None));
-                } else {
-                    filtered += 1;
-                }
-            }
-            return PlanResult {
-                entries: plan,
-                filtered,
-            };
+        if let Some(main) = main
+            && wanted(&mut out, &["main"])
+        {
+            out.entries
+                .push(entry("main".to_string(), true, main, None));
         }
-
-        if let Some(main) = main {
-            let main_file = self.context.def_interner.function_meta(&main).source_file;
-            let file_ok = matching_files
-                .as_ref()
-                .is_none_or(|m| m.contains(&main_file));
-            if file_ok && matches_name("main") {
-                plan.push(entry("main".to_string(), true, main, None));
-            } else {
-                filtered += 1;
-            }
+        if mode == EntryMode::Main || (mode == EntryMode::Auto && self.package.is_binary()) {
+            return out;
         }
 
         let functions = crate_functions(&self.context, self.crate_id);
         for func in &functions.concrete {
             if Some(*func) != main {
-                let name = self
-                    .context
-                    .fully_qualified_function_name(&self.crate_id, func);
-                let src_file = self.context.def_interner.function_meta(func).source_file;
-                let file_ok = matching_files
-                    .as_ref()
-                    .is_none_or(|m| m.contains(&src_file));
-                if file_ok && matches_name(&name) {
-                    plan.push(entry(name, false, *func, None));
-                } else {
-                    filtered += 1;
+                let name = function_path(&self.context, func);
+                if wanted(&mut out, &[&name]) {
+                    out.entries.push(entry(name, false, *func, None));
                 }
             }
         }
@@ -527,54 +521,49 @@ impl<'a> PreparedPackage<'a> {
         // Generic functions cannot be lowered on their own. Their concrete
         // instantiations exist in the SSA of every function that calls them
         // (tests included), so each one is analyzed as its own entry point.
-        if !functions.generic_files.is_empty() {
-            let active_generics: BTreeSet<String> = match &matching_files {
-                None => functions.generic_files.keys().cloned().collect(),
-                Some(m) => {
-                    let mut kept = BTreeSet::new();
-                    for (name, files) in &functions.generic_files {
-                        if files.iter().any(|f| m.contains(f)) {
-                            kept.insert(name.clone());
-                        } else {
-                            filtered += 1;
+        if !functions.generic.is_empty() {
+            let selective = function_filter.is_some() || !filters.is_empty();
+            let sources: Vec<FuncId> = functions
+                .concrete
+                .iter()
+                .chain(&functions.tests)
+                .copied()
+                .chain(main)
+                .collect();
+            // Whether each function name seen so far is wanted.
+            let mut seen: BTreeMap<String, bool> = BTreeMap::new();
+            for source in sources {
+                for (instance, name) in generic_instances(&self.context, source, &functions.generic)
+                {
+                    // The SSA only keeps a function's own name. One instance
+                    // stands for all functions of that name, except when one of
+                    // them was asked for: it could be any of these.
+                    let paths = &functions.generic[&name];
+                    match seen.get(&name) {
+                        Some(true) if selective && paths.len() > 1 => {}
+                        Some(_) => continue,
+                        None => {
+                            let names: Vec<&str> = std::iter::once(&name)
+                                .chain(paths)
+                                .map(String::as_str)
+                                .collect();
+                            let wanted = wanted(&mut out, &names);
+                            seen.insert(name.clone(), wanted);
+                            if !wanted {
+                                continue;
+                            }
                         }
                     }
-                    kept
-                }
-            };
-            if !active_generics.is_empty() {
-                let sources: Vec<FuncId> = functions
-                    .concrete
-                    .iter()
-                    .chain(&functions.tests)
-                    .copied()
-                    .chain(main)
-                    .collect();
-                let mut covered = BTreeSet::new();
-                for source in sources {
-                    for (instance, name) in
-                        generic_instances(&self.context, source, &active_generics)
-                    {
-                        if !covered.insert(name.clone()) {
-                            continue;
-                        }
-                        if !matches_name(&name) {
-                            filtered += 1;
-                            continue;
-                        }
-                        let label = format!(
-                            "{name} (instantiated from {})",
-                            self.context.function_name(&source)
-                        );
-                        plan.push(entry(label, false, source, Some(instance)));
-                    }
+                    let label = format!(
+                        "{name} (instantiated from {})",
+                        self.context.function_name(&source)
+                    );
+                    out.entries
+                        .push(entry(label, false, source, Some(instance)));
                 }
             }
         }
-        PlanResult {
-            entries: plan,
-            filtered,
-        }
+        out
     }
 
     fn lower_entry(&mut self, entry: &PlannedEntry) -> EntrySsa {
@@ -632,23 +621,16 @@ pub fn worker_main(
     entry: EntryMode,
     function_filter: Option<&str>,
     filters: &[String],
-    only_files: Option<&[PathBuf]>,
 ) -> Result<(), String> {
     on_compiler_thread(|| {
         let loaded = load_workspace(program_dir, Some(package), false)?;
-        let prog_canon = program_dir
-            .canonicalize()
-            .unwrap_or_else(|_| program_dir.to_path_buf());
-        let file_filter = FileFilter::new(only_files, &loaded.workspace.root_dir, &prog_canon);
         let package = loaded
             .workspace
             .into_iter()
             .next()
             .ok_or("package not found")?;
         let mut prepared = PreparedPackage::new(&loaded, package)?;
-        let plan = prepared
-            .plan(entry, function_filter, filters, &file_filter)
-            .entries;
+        let plan = prepared.plan(entry, function_filter, filters).entries;
         let mut stdout = std::io::stdout().lock();
         let mut send = |line: String| {
             writeln!(stdout, "{line}")
@@ -736,25 +718,23 @@ impl Session {
             plan,
             startup,
         } = *pool;
+        // `--name=value`, so that a value starting with a dash is not an option.
+        let option = |name: &str, value: &OsStr| {
+            let mut arg = OsString::from(format!("--{name}="));
+            arg.push(value);
+            arg
+        };
         let mut command = Command::new(&worker.exe);
         command
             .arg("__lower")
-            .arg("--program-dir")
-            .arg(options.program_dir)
-            .arg("--package")
-            .arg(package.name.to_string())
-            .arg("--entry")
-            .arg(options.entry.as_arg());
+            .arg(option("program-dir", options.program_dir.as_os_str()))
+            .arg(option("package", package.name.to_string().as_ref()))
+            .arg(option("entry", options.entry.as_arg().as_ref()));
         if let Some(filter) = options.function_filter {
-            command.arg("--function").arg(filter);
+            command.arg(option("function", filter.as_ref()));
         }
         for pattern in options.filter {
-            command.arg("--filter").arg(pattern);
-        }
-        if let Some(files) = options.only_files {
-            for file in files {
-                command.arg("--only-file").arg(file);
-            }
+            command.arg(option("filter", pattern.as_ref()));
         }
         let mut child = command
             .stdin(Stdio::piped())
@@ -873,13 +853,16 @@ impl Session {
 /// entry that outgrows it is put aside and retried at the end, alone, with
 /// most of the memory then available. `--entry-timeout` is the total time an
 /// entry may take, so the retry only gets what the first attempt left.
+///
+/// A worker that does not start is an error: it says nothing about the entry,
+/// and leaving the entries out would look like a clean result.
 fn lower_in_workers(
     worker: &Worker,
     options: &LoadOptions,
     package: &Package,
     plan: &[PlannedEntry],
     startup: Duration,
-) -> Vec<EntrySsa> {
+) -> Result<Vec<EntrySsa>, String> {
     let jobs = worker.jobs.clamp(1, plan.len().max(1));
     let share = meminfo_bytes("MemTotal:").map(|total| (total / 2 / jobs as u64).max(2 * GIB));
     let all: Vec<(usize, Duration)> = (0..plan.len()).map(|i| (i, worker.timeout)).collect();
@@ -890,10 +873,10 @@ fn lower_in_workers(
         plan,
         startup,
     };
-    let (mut results, deferred) = lower_pass(&pool, &all, jobs, share.filter(|_| jobs > 1));
+    let (mut results, deferred) = lower_pass(&pool, &all, jobs, share.filter(|_| jobs > 1))?;
     if !deferred.is_empty() {
         let alone = meminfo_bytes("MemAvailable:").map(|available| available / 4 * 3);
-        let (retried, still_too_big) = lower_pass(&pool, &deferred, 1, alone);
+        let (retried, still_too_big) = lower_pass(&pool, &deferred, 1, alone)?;
         for (index, lowered) in retried.into_iter().enumerate() {
             if lowered.is_some() {
                 results[index] = lowered;
@@ -906,17 +889,21 @@ fn lower_in_workers(
             )));
         }
     }
-    plan.iter()
+    Ok(plan
+        .iter()
         .zip(results)
         .map(|(entry, ssa)| EntrySsa {
             name: entry.name.clone(),
             is_main: entry.is_main,
             ssa: ssa.unwrap_or_else(|| Err("not lowered".to_string())),
         })
-        .collect()
+        .collect())
 }
 
 type Budgeted = (usize, Duration);
+
+/// Results indexed like the plan, and the entries that need another attempt.
+type Pass = (Vec<Option<Result<String, String>>>, Vec<Budgeted>);
 
 /// What every worker of one package is started with.
 #[derive(Clone, Copy)]
@@ -931,13 +918,13 @@ struct Pool<'a> {
 
 /// Lower `entries` (plan index, time left) with `jobs` workers; returns the
 /// results (indexed like `plan`) and the entries that outgrew `memory_cap`,
-/// with the time they have left.
+/// with the time they have left. Fails when a worker does not start.
 fn lower_pass(
     pool: &Pool,
     entries: &[Budgeted],
     jobs: usize,
     memory_cap: Option<u64>,
-) -> (Vec<Option<Result<String, String>>>, Vec<Budgeted>) {
+) -> Result<Pass, String> {
     let (worker, plan) = (pool.worker, pool.plan);
     let timed_out = || {
         format!(
@@ -954,17 +941,15 @@ fn lower_pass(
             scope.spawn(|| {
                 let mut session: Option<Session> = None;
                 while let Some((index, budget)) = queue.lock().expect("queue lock").pop() {
-                    if let Some(error) = fatal.lock().expect("fatal lock").clone() {
-                        results.lock().expect("results lock")[index] = Some(Err(error));
-                        continue;
+                    if fatal.lock().expect("fatal lock").is_some() {
+                        break;
                     }
                     if session.is_none() {
                         match Session::start(pool) {
                             Ok(started) => session = Some(started),
                             Err(error) => {
-                                *fatal.lock().expect("fatal lock") = Some(error.clone());
-                                results.lock().expect("results lock")[index] = Some(Err(error));
-                                continue;
+                                *fatal.lock().expect("fatal lock") = Some(error);
+                                break;
                             }
                         }
                     }
@@ -1024,9 +1009,12 @@ fn lower_pass(
             });
         }
     });
+    if let Some(error) = fatal.into_inner().expect("fatal lock") {
+        return Err(error);
+    }
     let mut deferred = deferred.into_inner().expect("deferred lock");
     deferred.sort_unstable_by_key(|(index, _)| *index);
-    (results.into_inner().expect("results lock"), deferred)
+    Ok((results.into_inner().expect("results lock"), deferred))
 }
 
 fn display_name(root: &Path, path: &Path) -> String {
@@ -1041,9 +1029,9 @@ struct CrateFunctions {
     /// Constrained, non-generic functions with bodies: lowered on their own.
     concrete: Vec<FuncId>,
     /// Constrained functions that cannot be lowered as `main` (generic, or taking
-    /// references or vectors): only reachable through their instances in callers,
-    /// keyed by function name with the source files where they are defined.
-    generic_files: HashMap<String, BTreeSet<FileId>>,
+    /// references or vectors): only reachable through their instances in callers.
+    /// The paths of all functions with a name, by that name.
+    generic: BTreeMap<String, Vec<String>>,
     /// Test functions, which instantiate generic code with concrete types.
     tests: Vec<FuncId>,
 }
@@ -1056,7 +1044,7 @@ fn crate_functions(context: &Context, crate_id: CrateId) -> CrateFunctions {
     all.dedup();
     let mut out = CrateFunctions {
         concrete: Vec::new(),
-        generic_files: HashMap::new(),
+        generic: BTreeMap::new(),
         tests: Vec::new(),
     };
     for func in all {
@@ -1107,13 +1095,20 @@ fn crate_functions(context: &Context, crate_id: CrateId) -> CrateFunctions {
         if !generic && main_compatible {
             out.concrete.push(func);
         } else {
-            out.generic_files
+            out.generic
                 .entry(interner.function_name(&func).to_string())
                 .or_default()
-                .insert(meta.source_file);
+                .push(function_path(context, &func));
         }
     }
     out
+}
+
+/// The path of `func` in the crate that defines it: a default method that a type
+/// inherits from a trait lives in the crate of the trait.
+fn function_path(context: &Context, func: &FuncId) -> String {
+    let crate_id = context.def_interner.function_module(*func).krate;
+    context.fully_qualified_function_name(&crate_id, func)
 }
 
 /// `main` cannot take references or vectors; such functions are analyzed
@@ -1163,7 +1158,7 @@ fn collect_item(item: &items::Item, out: &mut Vec<FuncId>) {
 fn generic_instances(
     context: &Context,
     source: FuncId,
-    generic_names: &BTreeSet<String>,
+    generic: &BTreeMap<String, Vec<String>>,
 ) -> Vec<(FunctionId, String)> {
     let outcome = catch_unwind(AssertUnwindSafe(|| {
         let program = monomorphize(source, &context.def_interner, false).ok()?;
@@ -1173,7 +1168,7 @@ fn generic_instances(
                 .iter()
                 .filter(|(id, f)| {
                     **id != ssa.main_id
-                        && generic_names.contains(f.name())
+                        && generic.contains_key(f.name())
                         && f.to_string().starts_with("acir")
                 })
                 .map(|(id, f)| (*id, f.name().to_string()))

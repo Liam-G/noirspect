@@ -1,5 +1,6 @@
 //! noirspect: find under-constrained values in Noir circuits.
 
+pub mod changes;
 pub mod driver;
 pub mod graph;
 pub mod report;
@@ -7,6 +8,7 @@ pub mod rules;
 pub mod source;
 pub mod ssa;
 
+use changes::Changes;
 use driver::{EntryMode, LoadOptions, Worker, WorkspaceSsa};
 use rules::{Finding, RULES, Severity};
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -21,8 +23,10 @@ pub struct AnalysisOptions {
     pub function: Option<String>,
     /// Substring or glob filters on entry point or function path.
     pub filter: Vec<String>,
-    /// Restrict analysis to these `.nr` source files (`Some(vec![])` skips all entries).
-    pub only_files: Option<Vec<PathBuf>>,
+    /// Report only findings that involve these `.nr` source files (empty = all files).
+    pub only_files: Vec<PathBuf>,
+    /// Analyze only the packages these changes can affect.
+    pub changes: Option<Changes>,
     pub min_severity: Severity,
     /// Rules to run; rules not listed are skipped.
     pub rules: BTreeSet<&'static str>,
@@ -41,7 +45,8 @@ impl AnalysisOptions {
             entry: EntryMode::Auto,
             function: None,
             filter: Vec::new(),
-            only_files: None,
+            only_files: Vec::new(),
+            changes: None,
             min_severity: Severity::Info,
             rules: RULES
                 .iter()
@@ -66,13 +71,17 @@ pub struct Analysis {
     pub root: PathBuf,
     pub packages: Vec<String>,
     pub entries_analyzed: usize,
-    /// Entry points excluded by `--function`, `--filter`, `--only-file`, or `--changed-since`.
+    /// Entry points excluded by `--function` or `--filter`.
     pub entries_filtered: usize,
+    /// Packages that `--only-file` and `--changed-since` leave out.
+    pub packages_skipped: Vec<String>,
     pub findings: Vec<Finding>,
     /// Entry points the compiler could not lower to SSA; they are skipped.
     pub skipped: Vec<EntryError>,
     /// Findings left out because the baseline already accepted them.
     pub baselined: usize,
+    /// Things the user should know that are neither findings nor errors.
+    pub warnings: Vec<String>,
 }
 
 pub fn analyze(options: &AnalysisOptions) -> Result<Analysis, String> {
@@ -83,7 +92,8 @@ pub fn analyze(options: &AnalysisOptions) -> Result<Analysis, String> {
         entry: options.entry,
         function_filter: options.function.as_deref(),
         filter: &options.filter,
-        only_files: options.only_files.as_deref(),
+        only_files: &options.only_files,
+        changes: options.changes.as_ref(),
         worker: options.worker.clone(),
     })?;
     Ok(analyze_loaded(&workspace, options))
@@ -117,13 +127,6 @@ pub fn analyze_loaded(workspace: &WorkspaceSsa, options: &AnalysisOptions) -> An
     for package in &workspace.packages {
         entries_filtered += package.entries_filtered;
         let own_files: HashSet<&str> = package.sources.iter().map(|s| s.display.as_str()).collect();
-        let in_scope = |file: &str| {
-            own_files.contains(file)
-                && package
-                    .matched_files
-                    .as_ref()
-                    .is_none_or(|m| m.contains(file))
-        };
         for entry in &package.entries {
             let text = match &entry.ssa {
                 Ok(text) => text,
@@ -160,17 +163,18 @@ pub fn analyze_loaded(workspace: &WorkspaceSsa, options: &AnalysisOptions) -> An
                     for related in &mut finding.related {
                         normalize(&mut related.loc.file);
                     }
-                    // Only report code that belongs to the analyzed packages (and matched files).
-                    if finding.loc.as_ref().is_some_and(|l| in_scope(&l.file)) {
+                    // Only report code that belongs to the analyzed packages.
+                    if finding
+                        .loc
+                        .as_ref()
+                        .is_some_and(|l| own_files.contains(l.file.as_str()))
+                    {
                         findings.push(finding);
                     }
                 }
             }
         }
         for file in &package.sources {
-            if !in_scope(&file.display) {
-                continue;
-            }
             for mut finding in source::empty_safety_comments(&file.display, &file.text) {
                 finding.package = package.name.clone();
                 findings.push(finding);
@@ -189,19 +193,77 @@ pub fn analyze_loaded(workspace: &WorkspaceSsa, options: &AnalysisOptions) -> An
     });
     let mut findings = dedupe(findings);
     assign_fingerprints(&mut findings, &sources);
+    // Fingerprints count identical lines, so files are left out only now.
+    let only_files: HashMap<&str, &BTreeSet<String>> = workspace
+        .packages
+        .iter()
+        .filter_map(|p| Some((p.name.as_str(), p.only_files.as_ref()?)))
+        .collect();
+    findings.retain(|f| {
+        only_files.get(f.package.as_str()).is_none_or(|files| {
+            f.loc
+                .iter()
+                .chain(f.related.iter().map(|r| &r.loc))
+                .any(|loc| files.contains(&loc.file))
+        })
+    });
+    let narrowed = options.function.is_some() || !options.filter.is_empty();
     let before = findings.len();
-    findings.retain(|f| !options.baseline.contains(&f.fingerprint));
+    findings.retain(|f| {
+        !options.baseline.contains(&f.fingerprint) || (narrowed && !identified_alone(f, &sources))
+    });
     let baselined = before - findings.len();
 
     Analysis {
         root: workspace.root.clone(),
         packages: workspace.packages.iter().map(|p| p.name.clone()).collect(),
+        packages_skipped: workspace
+            .packages
+            .iter()
+            .filter(|p| p.skipped)
+            .map(|p| p.name.clone())
+            .collect(),
         entries_analyzed,
         entries_filtered,
         findings,
         skipped,
         baselined,
+        warnings: workspace.warnings.clone(),
     }
+}
+
+/// The text of a finding's line, however it is indented.
+fn line_text(finding: &Finding, sources: &HashMap<&str, &str>) -> String {
+    finding
+        .loc
+        .as_ref()
+        .and_then(|loc| {
+            let line = loc.line.saturating_sub(1) as usize;
+            sources.get(loc.file.as_str())?.lines().nth(line)
+        })
+        .map(normalize_line)
+        .unwrap_or_default()
+}
+
+fn normalize_line(line: &str) -> String {
+    line.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Whether a finding's fingerprint is the same in a run that leaves out entry
+/// points. The fingerprint counts the findings on identical lines, so when
+/// there is another such line, a finding from a left-out entry point may be
+/// missing from the count, and the fingerprint may be another finding's.
+fn identified_alone(finding: &Finding, sources: &HashMap<&str, &str>) -> bool {
+    // Comments are read from every source file, whatever the entry points.
+    if finding.rule == "NUC-008" {
+        return true;
+    }
+    let text = line_text(finding, sources);
+    let file = finding
+        .loc
+        .as_ref()
+        .and_then(|l| sources.get(l.file.as_str()));
+    file.is_some_and(|f| f.lines().filter(|l| normalize_line(l) == text).count() == 1)
 }
 
 /// Fingerprint each finding by rule, file and the text of its line (plus an
@@ -211,16 +273,7 @@ fn assign_fingerprints(findings: &mut [Finding], sources: &HashMap<&str, &str>) 
     let mut seen: HashMap<(String, String, String), usize> = HashMap::new();
     for f in findings.iter_mut() {
         let (file, text) = match &f.loc {
-            Some(loc) => {
-                let line = sources
-                    .get(loc.file.as_str())
-                    .and_then(|t| t.lines().nth(loc.line.saturating_sub(1) as usize))
-                    .unwrap_or_default();
-                (
-                    loc.file.clone(),
-                    line.split_whitespace().collect::<Vec<_>>().join(" "),
-                )
-            }
+            Some(loc) => (loc.file.clone(), line_text(f, sources)),
             None => (String::new(), f.message.clone()),
         };
         let key = (f.rule.to_string(), file, text);
