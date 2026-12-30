@@ -15,9 +15,10 @@ and the line of the weak check.
 
 ## Quick start
 
-Download a prebuilt binary for Linux (x86_64, arm64) or macOS (arm64) from the
-[latest release](https://github.com/Liam-G/noirspect/releases/latest), or build
-from source with Rust 1.89 or newer. `nargo` is not needed either way:
+Install the prebuilt binary for Linux (x86_64, arm64) or macOS (arm64) with
+Homebrew, `brew install liam-g/tap/noirspect`, or download it from the
+[latest release](https://github.com/Liam-G/noirspect/releases/latest). You can also
+build from source with Rust 1.89 or newer. `nargo` is not needed either way:
 noirspect builds the compiler crates of nargo 1.0.0-rc.5 into itself
 (`noirspect --version` names the release).
 
