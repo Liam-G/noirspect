@@ -1,7 +1,8 @@
 //! The rule catalogue and the SSA-level rules.
 
 use crate::graph::{
-    Atom, Constraint, ConstraintKind, Graph, HintCall, HintSlice, Leaf, Leaves, Linear, ratio_bits,
+    Atom, Constraint, ConstraintKind, Graph, HintCall, HintSlice, Leaf, Leaves, Linear,
+    bn254_modulus, ratio_bits,
 };
 use crate::ssa::{BinOp, Instr, Kind, Loc, Operand, Val, array_len, int_bits, is_array, is_field};
 use num_bigint::BigInt;
@@ -398,8 +399,17 @@ fn constant_only(ctx: &mut Ctx, hint: &HintCall, slice: &HintSlice) {
             }
             &h_slice_owned
         };
-        for c in touching(g, h_slice) {
-            let Some(leaves) = c.leaves.exact() else {
+        // `a - b` on unsigned integers constrains `a >= b`, so an input there
+        // ties the group down like one in an assertion.
+        let subtractions = h_slice.instrs.iter().filter_map(|i| {
+            let (a, b) = g.checked_subtraction(*i)?;
+            Some(g.leaves_of(a).union(&g.leaves_of(b)))
+        });
+        for leaves in touching(g, h_slice)
+            .map(|c| c.leaves.clone())
+            .chain(subtractions)
+        {
+            let Some(leaves) = leaves.exact() else {
                 return;
             };
             for leaf in leaves {
@@ -663,15 +673,6 @@ fn unchecked_decomposition(ctx: &mut Ctx, idx: usize) {
     }
 }
 
-/// BN254 scalar field modulus `p`.
-fn bn254_modulus() -> BigInt {
-    BigInt::parse_bytes(
-        b"21888242871839275222246405745257275088548364400416034343698204186575808495617",
-        10,
-    )
-    .expect("valid BN254 modulus")
-}
-
 /// Tightest inclusive upper bound proven on a single limb.
 fn limb_max(g: &Graph, v: Val) -> Option<BigInt> {
     let stripped = g.strip_casts(v);
@@ -686,12 +687,14 @@ fn limb_max(g: &Graph, v: Val) -> Option<BigInt> {
 
 /// NUC-003, second form: every limb fits its slot, but together the limbs can
 /// reach the field modulus, so `x` and `x + p` both decompose. The stdlib's
-/// `decompose` closes this by comparing every limb to the modulus; if any limb
-/// has no constraint beyond its own range/boolean check and the recombination,
-/// the modulus check is missing or incomplete.
+/// `decompose` closes this by comparing every limb to the modulus with the help
+/// of a borrow; if any limb has no constraint beyond its own range/boolean check
+/// and the recombination, the modulus check is missing or incomplete. A check
+/// of the top limb against a constant can also be enough by itself: when it
+/// proves a bound that bound decides, and any other form keeps the rule quiet.
 fn modulus_aliasing(ctx: &mut Ctx, idx: usize, call: usize, limbs: &[(Val, BigInt, Leaf)]) {
     let g = ctx.g;
-    let Some((top, weight, _)) = limbs.last() else {
+    let Some((top, weight, leaf)) = limbs.last() else {
         return;
     };
     let (Some(bound), Some(weight_bits)) =
@@ -720,24 +723,29 @@ fn modulus_aliasing(ctx: &mut Ctx, idx: usize, call: usize, limbs: &[(Val, BigIn
     if slice.truncated {
         return;
     }
-    let mut uncompared = Vec::new();
-    for (v, _, leaf) in limbs {
-        let value = g.strip_casts(*v);
-        let compared = touching(g, &slice).any(|c| {
-            let own_range = matches!(
-                &g.instrs[c.instr].kind,
-                Kind::RangeCheck { value: Operand::Val(rv), .. } if g.strip_casts(*rv) == value
-            );
-            let own_bool = g.is_boolean_check(c.instr) == Some(value);
-            c.instr != idx
-                && !own_range
-                && !own_bool
-                && c.leaves.may_include(&Leaves::single(*leaf))
-        });
-        if !compared {
-            uncompared.push(*leaf);
-        }
+    let compares = |c: &Constraint, v: Val, leaf: Leaf| {
+        let value = g.strip_casts(v);
+        let own_range = matches!(
+            &g.instrs[c.instr].kind,
+            Kind::RangeCheck { value: Operand::Val(rv), .. } if g.strip_casts(*rv) == value
+        );
+        let own_bool = g.is_boolean_check(c.instr) == Some(value);
+        c.instr != idx && !own_range && !own_bool && c.leaves.may_include(&Leaves::single(leaf))
+    };
+    let only_limbs = |c: &Constraint| {
+        let limb = |l: &Leaf| limbs.iter().any(|(_, _, leaf)| leaf == l);
+        c.leaves.exact().is_some_and(|set| set.iter().all(limb))
+    };
+    if touching(g, &slice)
+        .any(|c| compares(c, *top, *leaf) && only_limbs(c) && !bounds_measurably(g, c.instr, *top))
+    {
+        return;
     }
+    let uncompared: Vec<Leaf> = limbs
+        .iter()
+        .filter(|(v, _, leaf)| !touching(g, &slice).any(|c| compares(c, *v, *leaf)))
+        .map(|(_, _, leaf)| *leaf)
+        .collect();
     if uncompared.is_empty() {
         return;
     }
@@ -758,6 +766,29 @@ fn modulus_aliasing(ctx: &mut Ctx, idx: usize, call: usize, limbs: &[(Val, BigIn
         )
     };
     ctx.push("NUC-003", hint, message, related, escapes);
+}
+
+/// Constraint `idx` compares `v` with a constant in a form [`limb_max`] reads:
+/// `v < C`, `C < v`, or a range check of `C - v`.
+fn bounds_measurably(g: &Graph, idx: usize, v: Val) -> bool {
+    let is_v = |op: &Operand| {
+        op.val()
+            .is_some_and(|o| g.strip_casts(o) == g.strip_casts(v))
+    };
+    let def = |op: &Operand| op.val().and_then(|v| g.def(v)).map(|i| &i.kind);
+    match &g.instrs[idx].kind {
+        Kind::Constrain { lhs, rhs, .. } if rhs.constant().is_some() => matches!(
+            def(lhs),
+            Some(Kind::Binary { op: BinOp::Lt, lhs: a, rhs: b, .. })
+                if (is_v(a) && b.constant().is_some()) || (a.constant().is_some() && is_v(b))
+        ),
+        Kind::RangeCheck { value, .. } => matches!(
+            def(value),
+            Some(Kind::Binary { op: BinOp::Sub, lhs: a, rhs: b, .. })
+                if a.constant().is_some() && is_v(b)
+        ),
+        _ => false,
+    }
 }
 
 /// Bits a limb is proven to fit in: its type, a range check, or a boolean check.
@@ -1086,40 +1117,59 @@ fn partial_selection(ctx: &mut Ctx, hint: &HintCall, slice: &HintSlice) {
 }
 
 /// The direction in which a checked unsigned subtraction `a - b` bounds the
-/// hint's values via its implicit underflow check `a >= b`.
-fn subtraction_bound(g: &Graph, idx: usize, call: usize) -> Option<Bound> {
-    let instr = g.instrs[idx];
-    let Kind::Binary {
-        op: BinOp::Sub,
-        unchecked: false,
-        lhs: a,
-        rhs: b,
-    } = &instr.kind
-    else {
-        return None;
-    };
-    let unsigned = instr
-        .results
-        .first()
-        .and_then(|v| g.type_of(*v))
-        .is_some_and(|t| t.starts_with('u') && int_bits(t).is_some_and(|bits| bits > 1));
-    if !unsigned {
+/// hint's values, given that `a - b >= 0`. The inner `None` means it relates the
+/// hint to something else in a way that has no single direction.
+fn subtraction_bound(g: &Graph, idx: usize, call: usize) -> Option<Option<Bound>> {
+    let (a, b) = g.checked_subtraction(idx)?;
+    let leaves = g.leaves_of(a).union(&g.leaves_of(b));
+    if !leaves.may_touch_call(call) || !leaves.may_reach_beyond(call) {
         return None;
     }
-    let (hint_on_a, hint_on_b) = (
-        g.leaves_of(a).may_touch_call(call),
-        g.leaves_of(b).may_touch_call(call),
-    );
-    let increasing = |side: &Operand| {
-        g.linear(side)
-            .terms
-            .iter()
-            .all(|(atom, coeff)| !g.atom_leaves(atom).may_touch_call(call) || coeff.is_positive())
+    if leaves.is_many() {
+        return Some(None);
+    }
+    // The hint may be on both sides, as in `2 * r - (y - r * r)`: what counts
+    // is its sign in the whole difference.
+    let Some(difference) = g.instrs[idx].results.first() else {
+        return Some(None);
     };
-    match (hint_on_a, hint_on_b) {
-        (false, true) if !g.leaves_of(a).is_empty() && increasing(b) => Some(Bound::Upper),
-        (true, false) if !g.leaves_of(b).is_empty() && increasing(a) => Some(Bound::Lower),
-        _ => None,
+    let mut signs = BTreeSet::new();
+    for (atom, coeff) in &g.linear(&Operand::Val(*difference)).terms {
+        if !g.atom_leaves(atom).may_touch_call(call) {
+            continue;
+        }
+        if !grows_with_hint(g, atom, call, 0) {
+            return Some(None);
+        }
+        signs.insert(coeff.is_positive());
+    }
+    match (signs.contains(&true), signs.contains(&false)) {
+        (true, false) => Some(Some(Bound::Lower)),
+        (false, true) => Some(Some(Bound::Upper)),
+        (true, true) => Some(None),
+        // The hint cancels out, so nothing is said about it.
+        (false, false) => None,
+    }
+}
+
+/// Whether `atom` certainly grows with the hint's values: it is one of them, or
+/// a product of factors that do not shrink when they grow.
+fn grows_with_hint(g: &Graph, atom: &Atom, call: usize, depth: usize) -> bool {
+    match atom {
+        Atom::Value(v) => g
+            .hint_value(&Operand::Val(*v))
+            .is_some_and(|leaf| leaf.hint_call() == Some(call)),
+        Atom::Product(a, b) => [a, b].into_iter().all(|factor| {
+            !g.leaves_of_val(*factor).may_touch_call(call)
+                || (depth < 8
+                    && g.linear(&Operand::Val(*factor))
+                        .terms
+                        .iter()
+                        .filter(|(atom, _)| g.atom_leaves(atom).may_touch_call(call))
+                        .all(|(atom, coeff)| {
+                            coeff.is_positive() && grows_with_hint(g, atom, call, depth + 1)
+                        }))
+        }),
     }
 }
 
@@ -1147,6 +1197,7 @@ fn one_directional_bound(ctx: &mut Ctx, hint: &HintCall, slice: &HintSlice) {
     let mut sub_result_escapes = false;
     for &idx in &slice.instrs {
         if let Some(bound) = subtraction_bound(g, idx, hint.instr) {
+            let Some(bound) = bound else { return };
             directions.insert(bound == Bound::Upper);
             first_bound.get_or_insert(idx);
             if let Some(&res) = g.instrs[idx].results.first()

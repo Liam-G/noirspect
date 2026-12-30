@@ -34,6 +34,16 @@ unconstrained fn split_u128_hint(x: Field) -> (u128, u128) {
     (lo, hi)
 }
 
+unconstrained fn split_three_hint(x: Field) -> (u128, u64, u64) {
+    let (lo, hi) = split_u128_hint(x);
+    (lo, hi as u64, (hi >> 64) as u64)
+}
+
+unconstrained fn split_borrow_hint(x: Field) -> (Field, Field, bool) {
+    let (lo, hi) = split_hint(x);
+    (lo, hi, lte_hint(PLO, lo))
+}
+
 global TWO_POW_128: Field = 340282366920938463463374607431768211456;
 // The BN254 scalar field modulus, as 128-bit limbs.
 global PLO: Field = 53438638232309528389504892708671455233;
@@ -116,6 +126,35 @@ pub fn vuln_7(x: Field) {
     rhi.assert_max_bit_size::<128>();
 }
 
+// expect: NUC-003
+pub fn vuln_8(x: Field) {
+    // Safety: hi may equal the top half of the modulus, and then lo is not checked
+    let (lo, hi) = unsafe { split_u128_hint(x) };
+    assert(hi <= 64323764613183177041862057485226039389);
+    assert((lo as Field) + (hi as Field) * TWO_POW_128 == x);
+}
+
+// expect: NUC-003
+pub fn vuln_9(x: Field) {
+    // Safety: like vuln_7, with the borrow returned by the same hint
+    let (lo, hi, borrow) = unsafe { split_borrow_hint(x) };
+    lo.assert_max_bit_size::<128>();
+    hi.assert_max_bit_size::<128>();
+    assert(lo + hi * TWO_POW_128 == x);
+    let rhi = PHI - hi - (borrow as Field);
+    rhi.assert_max_bit_size::<128>();
+}
+
+// expect: NUC-003
+pub fn vuln_10(x: Field, flag: bool) {
+    // Safety: hi is only bounded when flag is set
+    let (lo, hi) = unsafe { split_u128_hint(x) };
+    if flag {
+        let _slack = 64323764613183177041862057485226039388 - hi;
+    }
+    assert((lo as Field) + (hi as Field) * TWO_POW_128 == x);
+}
+
 pub fn safe_1(x: Field) {
     // Safety: every bit is checked to be 0 or 1 and recombined
     let bits = unsafe { bits_hint(x) };
@@ -192,6 +231,37 @@ pub fn safe_7(x: Field) {
     assert((lo as Field) + (hi as Field) * TWO_POW_128 == x);
 }
 
+pub fn safe_8(x: Field) {
+    // Safety: hi <= PHI - 1 keeps hi * 2^128 + lo < p
+    let (lo, hi) = unsafe { split_u128_hint(x) };
+    assert(hi <= 64323764613183177041862057485226039388);
+    assert((lo as Field) + (hi as Field) * TWO_POW_128 == x);
+}
+
+pub fn safe_9(x: Field) {
+    // Safety: PHI - 1 - hi fits 128 bits only when hi < PHI
+    let (lo, hi) = unsafe { split_hint(x) };
+    lo.assert_max_bit_size::<128>();
+    hi.assert_max_bit_size::<128>();
+    (PHI - 1 - hi).assert_max_bit_size::<128>();
+    assert(lo + hi * TWO_POW_128 == x);
+}
+
+pub fn safe_10(x: Field) {
+    // Safety: the two high limbs together stay below PHI
+    let (lo, mid, hi) = unsafe { split_three_hint(x) };
+    let top = (mid as u128) + (hi as u128) * 0x10000000000000000;
+    assert(top < 64323764613183177041862057485226039389);
+    assert((lo as Field) + (top as Field) * TWO_POW_128 == x);
+}
+
+pub fn safe_11(x: Field) {
+    // Safety: the checked subtraction underflows unless hi < PHI
+    let (lo, hi) = unsafe { split_u128_hint(x) };
+    let _slack = 64323764613183177041862057485226039388 - hi;
+    assert((lo as Field) + (hi as Field) * TWO_POW_128 == x);
+}
+
 // The look-alikes accept honest witnesses (run with `nargo test`).
 #[test]
 fn honest_inputs_pass() {
@@ -203,4 +273,10 @@ fn honest_inputs_pass() {
     safe_6(5);
     safe_6(-1);
     safe_7(5);
+    safe_8(5);
+    safe_8(TWO_POW_128 * 7 + 5);
+    safe_9(5);
+    safe_10(5);
+    safe_10(0x10000000000000000000000000000000000000000000000000000000000);
+    safe_11(5);
 }

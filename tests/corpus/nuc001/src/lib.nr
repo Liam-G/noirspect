@@ -45,6 +45,14 @@ unconstrained fn lte_hint(a: Field, b: Field) -> bool {
     (a as u128) <= (b as u128)
 }
 
+unconstrained fn half_hint(x: u32) -> u32 {
+    x / 2
+}
+
+unconstrained fn other_half_hint(x: u32) -> u32 {
+    x - x / 2
+}
+
 // expect: NUC-001
 pub fn vuln_1(sig: Field, msg: Field) {
     // Safety: the hint verifies the signature
@@ -92,6 +100,16 @@ pub fn vuln_6(x: Field) {
     let rhi = PHI - hi - (borrow as Field);
     rlo.assert_max_bit_size::<128>();
     rhi.assert_max_bit_size::<128>();
+}
+
+// expect: NUC-001
+pub fn vuln_7(x: u32) {
+    // Safety: the halves are compared to each other, but never to x
+    let a = unsafe { half_hint(x) };
+    // Safety: see above
+    let b = unsafe { other_half_hint(x) };
+    assert(a <= b);
+    assert(b <= a + 1);
 }
 
 pub fn safe_1(y: u64) {
@@ -152,6 +170,17 @@ pub fn safe_7(x: Field) {
     rhi.assert_max_bit_size::<128>();
 }
 
+pub fn safe_8(x: u32) {
+    // Safety: neither subtraction may underflow, so a + b == x
+    let a = unsafe { half_hint(x) };
+    // Safety: see above
+    let b = unsafe { other_half_hint(x) };
+    let _over = x - (a + b);
+    let _under = (a + b) - x;
+    assert(a <= b);
+    assert(b <= a + 1);
+}
+
 // The look-alikes accept honest witnesses (run with `nargo test`).
 #[test]
 fn honest_inputs_pass() {
@@ -165,4 +194,6 @@ fn honest_inputs_pass() {
     let _ = safe_5(7, 3);
     let _ = safe_6(10);
     safe_7(5);
+    safe_8(9);
+    safe_8(8);
 }
